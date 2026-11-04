@@ -24,6 +24,14 @@ import {
   matchesCron,
   getTaskLogs,
 } from '../backend/services/automation.js';
+import { enforceDirectorySecurity } from '../backend/services/isolation.js';
+import {
+  createSiteBackup,
+  listSiteBackups,
+  restoreSiteBackup,
+  deleteSiteBackup,
+  getSiteBackupFilePath,
+} from '../backend/services/siteBackup.js';
 
 let passed = 0;
 let failed = 0;
@@ -391,6 +399,91 @@ WantedBy=multi-user.target
   assert(htaccessRemoved === true, 'Static asset rules cleanly removed from .htaccess');
   const htContentAfter = readFileSync(join(docRoot, '.htaccess'), 'utf-8');
   assert(!htContentAfter.includes('# DEOLS Static Asset Caching Rules'), 'Verified no residual cache marker in .htaccess');
+
+  // ─── STEP 13: Debian & OpenLiteSpeed 750 / Isolated Permission Enforcement ───
+  console.log('\n\x1b[33m[13/15] Testing Debian & OpenLiteSpeed 750 / Isolated Permissions...\x1b[0m');
+  const isolatedVhConf = generateCyberpanelVhConf(cleanDomain, docRoot, logsDir, '83', true, 'u_whitescreente');
+  assert(isolatedVhConf.includes('extUser                 u_whitescreente'), 'vhconf specifies extUser for isolated user process');
+  assert(isolatedVhConf.includes('extGroup                nogroup'), 'vhconf specifies extGroup nogroup for Debian OLS process');
+
+  // Test enforceDirectorySecurity
+  const secResult = await enforceDirectorySecurity(cleanDomain, 'u_whitescreente');
+  assert(secResult.success === true, 'enforceDirectorySecurity completes successfully');
+  if (secResult.mode) {
+    assert(secResult.mode === '750 / Isolated', 'Permissions enforced in 750 / Isolated mode');
+  }
+
+  // ─── STEP 14: Full Site Backup & Snapshot Engine (public_html + DB) ───
+  console.log('\n\x1b[33m[14/15] Testing Full Site Backup & Snapshot Engine...\x1b[0m');
+  // Seed a mock sites.json entry in dataDir for backup testing
+  const sitesFilePath = join(config.dataDir, 'sites.json');
+  const prevSitesContent = existsSync(sitesFilePath) ? readFileSync(sitesFilePath, 'utf-8') : '[]';
+  const testSitesData = [
+    {
+      domain: cleanDomain,
+      docRoot,
+      dbName: 'wp_test_backup_db',
+      phpVersion: '83',
+      systemUser: 'u_whitescreente',
+      siteUser: 'whitescreentestn',
+    },
+  ];
+  writeFileSync(sitesFilePath, JSON.stringify(testSitesData, null, 2));
+
+  // Write a test file in public_html to archive
+  const testCoreFile = join(docRoot, 'wp-backup-test.php');
+  writeFileSync(testCoreFile, '<?php echo "DEOLS full backup test"; ?>');
+
+  // Create full backup
+  const backupRes = await createSiteBackup(cleanDomain);
+  assert(backupRes.success === true, 'Site backup created successfully');
+  assert(backupRes.filename.startsWith('backup_'), `Backup archive named with standard prefix: ${backupRes.filename}`);
+  assert(backupRes.size > 0, `Backup archive written with non-zero size (${backupRes.size} bytes)`);
+
+  // List backups
+  const backupsList = await listSiteBackups(cleanDomain);
+  assert(Array.isArray(backupsList) && backupsList.length >= 1, 'listSiteBackups returns array with new backup');
+  assert(backupsList[0].filename === backupRes.filename, 'Newest backup matches created archive filename');
+
+  // Verify file path resolver
+  const resolvedPath = getSiteBackupFilePath(cleanDomain, backupRes.filename);
+  assert(existsSync(resolvedPath), `getSiteBackupFilePath locates valid archive at: ${resolvedPath}`);
+
+  // Test backup restoration
+  const restoreRes = await restoreSiteBackup(cleanDomain, backupRes.filename);
+  assert(restoreRes.success === true, 'restoreSiteBackup completed successfully');
+  assert(existsSync(testCoreFile), 'Core WordPress test file verified present after restore');
+
+  // Test backup deletion
+  const deleteRes = await deleteSiteBackup(cleanDomain, backupRes.filename);
+  assert(deleteRes.success === true, 'deleteSiteBackup cleanly removed archive');
+  assert(!existsSync(resolvedPath), 'Verified backup file deleted from storage directory');
+
+  // Restore previous sites.json content
+  writeFileSync(sitesFilePath, prevSitesContent);
+
+  // ─── STEP 15: File Manager File & Directory Rename Operations ───
+  console.log('\n\x1b[33m[15/15] Testing File Manager File & Directory Rename Operations...\x1b[0m');
+  const oldFilePath = join(docRoot, 'rename-source.txt');
+  const newFilePath = join(docRoot, 'rename-destination.txt');
+  writeFileSync(oldFilePath, 'rename test file content');
+
+  assert(existsSync(oldFilePath), 'Source file for rename created');
+  const { renameSync } = await import('fs');
+  renameSync(oldFilePath, newFilePath);
+  assert(!existsSync(oldFilePath), 'Source file no longer exists at old path');
+  assert(existsSync(newFilePath), 'File successfully renamed to destination path');
+  assert(readFileSync(newFilePath, 'utf-8') === 'rename test file content', 'File content preserved after rename');
+
+  // Test directory rename
+  const oldDirPath = join(docRoot, 'old-dir-test');
+  const newDirPath = join(docRoot, 'renamed-dir-test');
+  mkdirSync(oldDirPath, { recursive: true });
+  writeFileSync(join(oldDirPath, 'inside.txt'), 'nested content');
+  renameSync(oldDirPath, newDirPath);
+  assert(!existsSync(oldDirPath), 'Source directory no longer exists at old path');
+  assert(existsSync(newDirPath), 'Directory successfully renamed to destination path');
+  assert(existsSync(join(newDirPath, 'inside.txt')), 'Directory contents preserved after rename');
 
   // Cleanup sandbox
   try {

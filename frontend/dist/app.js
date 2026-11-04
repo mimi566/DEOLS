@@ -842,7 +842,7 @@ async function renderSites(container) {
                     <svg viewBox="0 0 20 20" fill="currentColor" class="btn-icon" style="width: 13px; height: 13px; margin-right: 3px;"><path fill-rule="evenodd" d="M11.49 3.17c-.38-1.56-2.6-1.56-2.98 0a1.532 1.532 0 01-2.286.948c-1.372-.836-2.942.734-2.106 2.106.54.886.061 2.042-.947 2.287-1.561.379-1.561 2.6 0 2.978a1.532 1.532 0 01.947 2.287c-.836 1.372.734 2.942 2.106 2.106a1.532 1.532 0 012.287.947c.379 1.561 2.6 1.561 2.978 0a1.533 1.533 0 012.287-.947c1.372.836 2.942-.734 2.106-2.106a1.533 1.533 0 01.947-2.287c1.561-.379 1.561-2.6 0-2.978a1.532 1.532 0 01-.947-2.287c.836-1.372-.734-2.942-2.106-2.106a1.532 1.532 0 01-2.287-.947zM10 13a3 3 0 100-6 3 3 0 000 6z"/></svg>
                     Manage
                   </button>
-                  <button class="btn btn-sm btn-ghost" onclick="repairPerms('${site.domain}')" title="Repair permissions to nobody:nogroup">Repair</button>
+                  <button class="btn btn-sm btn-ghost" onclick="repairPerms('${site.domain}')" title="Repair permissions (750 / Isolated)">Repair</button>
                   <button class="btn btn-sm btn-danger" onclick="deleteSite('${site.domain}')" title="Delete site">Delete</button>
                 </div>
               </td>
@@ -971,9 +971,10 @@ function showSiteCredentialsModal(res) {
 }
 
 async function repairPerms(domain) {
-  const result = await api(`/sites/${domain}/repair-permissions`, { method: 'POST' });
-  if (result?.success) toast('Permissions repaired!', 'success');
-  else toast('Failed to repair permissions', 'error');
+  toast('Repairing permissions (750 / Isolated) for Debian & OpenLiteSpeed...', 'info');
+  const result = await api(`/sites/${encodeURIComponent(domain)}/repair-permissions`, { method: 'POST' });
+  if (result?.success) toast(result.message || 'Permissions repaired (750 / Isolated)!', 'success');
+  else toast(result?.error || result?.details || 'Failed to repair permissions', 'error');
 }
 
 async function deleteSite(domain) {
@@ -1087,6 +1088,7 @@ async function renderSiteManage(container, domain) {
         <button class="site-tab-btn" data-tab="security">Security</button>
         <button class="site-tab-btn" data-tab="ssh">SSH/FTP</button>
         <button class="site-tab-btn" data-tab="files">File Manager</button>
+        <button class="site-tab-btn" data-tab="backups">Backups</button>
         <button class="site-tab-btn" data-tab="cron">Cron Jobs</button>
         <button class="site-tab-btn" data-tab="logs">Logs</button>
       </div>
@@ -1166,6 +1168,9 @@ async function renderSiteManage(container, domain) {
           <div class="flex gap-3" style="flex-wrap:wrap;">
             <button class="btn btn-secondary btn-sm" onclick="repairPerms('${escapeHTML(domain)}')">
               🛠️ Repair Permissions (750 / Isolated)
+            </button>
+            <button class="btn btn-secondary btn-sm" onclick="takeSiteBackupNow('${escapeHTML(domain)}')">
+              📦 Take Backup Now
             </button>
             <button class="btn btn-secondary btn-sm" onclick="purgeSiteCache('${escapeHTML(domain)}')">
               ⚡ Purge LiteSpeed Cache (LSCache)
@@ -1757,7 +1762,28 @@ async function renderSiteManage(container, domain) {
         </div>
       </div>
 
-      <!-- 10. LOGS TAB PANE -->
+      <!-- 10. BACKUPS TAB PANE -->
+      <div class="site-tab-pane" id="pane-backups">
+        <div class="site-manage-card">
+          <div class="site-manage-card-header flex justify-between items-center" style="flex-wrap:wrap;gap:12px;">
+            <div>
+              <h3 class="site-manage-card-title">Full Site Backups & Snapshots</h3>
+              <p class="text-muted text-xs" style="margin:4px 0 0 0;">
+                Complete atomic backups (WordPress core/content files + MariaDB database dump). Stored in <code>/var/backups/deols/sites/${escapeHTML(domain)}/</code>
+              </p>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btn-create-backup" onclick="takeSiteBackupNow('${escapeHTML(domain)}')">
+              <svg viewBox="0 0 20 20" fill="currentColor" class="btn-icon" style="width:14px;height:14px;margin-right:4px;"><path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z"/></svg>
+              📦 Take Backup Now
+            </button>
+          </div>
+          <div id="site-backups-container" style="margin-top:16px;">
+            <p class="text-muted text-sm">Loading backups…</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 11. LOGS TAB PANE -->
       <div class="site-tab-pane" id="pane-logs">
         <div class="site-manage-card">
           <div class="site-manage-card-header">
@@ -1794,6 +1820,7 @@ async function renderSiteManage(container, domain) {
       if (tabName === 'vhost') loadVhostConf(domain);
       if (tabName === 'logs') loadSiteLogs(domain, currentSiteLogType);
       if (tabName === 'cache') loadSiteStaticCache(domain);
+      if (tabName === 'backups') loadSiteBackups(domain);
     });
   });
 
@@ -2245,6 +2272,148 @@ async function clearSiteLogs(domain) {
     await loadSiteLogs(domain, currentSiteLogType);
   } else {
     toast(res?.message || res?.error || 'Failed to clear logs', 'error');
+  }
+}
+
+// ─── Site Backups & Snapshots Functions ─────────────────────
+
+async function loadSiteBackups(domain) {
+  const container = document.getElementById('site-backups-container');
+  if (!container) return;
+  container.innerHTML = '<p class="text-muted text-sm">Loading backups…</p>';
+
+  const res = await api(`/sites/${encodeURIComponent(domain)}/backups`);
+  if (!res || !res.success) {
+    container.innerHTML = `<div class="empty-state"><p class="text-danger text-sm">${escapeHTML(res?.error || 'Failed to load backups')}</p></div>`;
+    return;
+  }
+
+  const backups = res.backups || [];
+  if (!backups.length) {
+    container.innerHTML = `
+      <div class="empty-state" style="padding:24px;text-align:center;">
+        <p class="text-muted mb-3" style="font-size:0.9rem;">No backups taken yet for <strong>${escapeHTML(domain)}</strong>.</p>
+        <button class="btn btn-secondary btn-sm" onclick="takeSiteBackupNow('${escapeHTML(domain)}')">
+          Take First Backup Now
+        </button>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Backup Archive</th>
+            <th>Size</th>
+            <th>Created</th>
+            <th style="text-align:right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${backups.map((b) => `
+            <tr>
+              <td>
+                <div class="flex items-center gap-2">
+                  <span style="font-size:16px;">📦</span>
+                  <div>
+                    <strong class="text-sm text-mono">${escapeHTML(b.filename)}</strong>
+                    <div class="text-xs text-muted">Full Snapshot (public_html + MariaDB SQL)</div>
+                  </div>
+                </div>
+              </td>
+              <td class="text-sm text-mono">${formatBytes(b.size)}</td>
+              <td class="text-sm text-muted">${timeAgo(b.createdAt)} (${new Date(b.createdAt).toLocaleString()})</td>
+              <td style="text-align:right;">
+                <div class="flex gap-2 justify-end">
+                  <button class="btn btn-sm btn-secondary" onclick="downloadSiteBackup('${escapeHTML(domain)}', '${escapeHTML(b.filename)}')">
+                    ⬇️ Download
+                  </button>
+                  <button class="btn btn-sm btn-ghost" onclick="restoreSiteBackup('${escapeHTML(domain)}', '${escapeHTML(b.filename)}')">
+                    🔄 Restore
+                  </button>
+                  <button class="btn btn-sm btn-danger" onclick="deleteSiteBackup('${escapeHTML(domain)}', '${escapeHTML(b.filename)}')">
+                    Del
+                  </button>
+                </div>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function takeSiteBackupNow(domain) {
+  const btn = document.getElementById('btn-create-backup');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<span class="loading-spinner"></span> Creating Backup…';
+  }
+  toast(`Generating full backup for ${domain} (files + database)…`, 'info', 6000);
+
+  const res = await api(`/sites/${encodeURIComponent(domain)}/backups`, { method: 'POST' });
+  if (btn) {
+    btn.disabled = false;
+    btn.innerHTML = '📦 Take Backup Now';
+  }
+
+  if (res?.success) {
+    toast(`Backup created: ${res.backup?.filename || 'Success'}`, 'success');
+    loadSiteBackups(domain);
+  } else {
+    toast(res?.error || res?.details || 'Failed to create backup', 'error');
+  }
+}
+
+async function downloadSiteBackup(domain, filename) {
+  toast(`Preparing download for ${filename}…`, 'info');
+  try {
+    const res = await api(`/sites/${encodeURIComponent(domain)}/backups/${encodeURIComponent(filename)}/download`, { raw: true });
+    if (!res || !res.ok) {
+      toast('Failed to download backup file', 'error');
+      return;
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      window.URL.revokeObjectURL(url);
+      a.remove();
+    }, 1000);
+  } catch (err) {
+    toast(`Download failed: ${err.message}`, 'error');
+  }
+}
+
+async function restoreSiteBackup(domain, filename) {
+  if (!confirm(`Are you sure you want to restore site '${domain}' from backup '${filename}'?\n\nThis will overwrite current public_html files and import the database dump.`)) {
+    return;
+  }
+  toast(`Restoring site ${domain} from ${filename}…`, 'info', 8000);
+  const res = await api(`/sites/${encodeURIComponent(domain)}/backups/${encodeURIComponent(filename)}/restore`, { method: 'POST' });
+  if (res?.success) {
+    toast(res.message || 'Site restored successfully!', 'success');
+  } else {
+    toast(res?.error || res?.details || 'Failed to restore site', 'error');
+  }
+}
+
+async function deleteSiteBackup(domain, filename) {
+  if (!confirm(`Delete backup '${filename}'? This cannot be undone.`)) return;
+  const res = await api(`/sites/${encodeURIComponent(domain)}/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+  if (res?.success) {
+    toast('Backup deleted', 'success');
+    loadSiteBackups(domain);
+  } else {
+    toast(res?.error || 'Failed to delete backup', 'error');
   }
 }
 
@@ -3240,6 +3409,7 @@ async function loadFileList(path) {
             <td>
               <div class="flex gap-2">
                 ${e.type === 'file' ? `<button class="btn btn-sm btn-ghost" onclick="event.stopPropagation(); editFile('${e.path}')">Edit</button>` : ''}
+                <button class="btn btn-sm btn-ghost" onclick="event.stopPropagation(); showRenameModal('${escapeHTML(e.path)}', '${escapeHTML(e.name)}')">Rename</button>
                 <button class="btn btn-sm btn-danger" onclick="event.stopPropagation(); deleteFile('${e.path}')">Del</button>
               </div>
             </td>
@@ -3302,6 +3472,69 @@ async function createFolder() {
   const result = await api('/files/mkdir', { method: 'POST', body: { path } });
   if (result?.success) { toast('Folder created', 'success'); closeModal(); loadFileList(fileCurrentPath); }
   else toast(result?.error || 'Failed', 'error');
+}
+
+function showRenameModal(path, currentName) {
+  showModal('Rename File or Directory', `
+    <div class="form-group mb-3">
+      <label class="form-label" style="font-weight:600;font-size:0.85rem;margin-bottom:6px;display:block;">Current Name</label>
+      <input type="text" class="input" value="${escapeHTML(currentName)}" readonly style="background:var(--bg-secondary);cursor:not-allowed;width:100%;">
+    </div>
+    <div class="form-group">
+      <label class="form-label" style="font-weight:600;font-size:0.85rem;margin-bottom:6px;display:block;">New Name</label>
+      <input type="text" id="rename-new-name" class="input" value="${escapeHTML(currentName)}" required style="width:100%;">
+    </div>
+  `, `
+    <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="submitRename('${escapeHTML(path)}')">Rename</button>
+  `);
+
+  setTimeout(() => {
+    const input = document.getElementById('rename-new-name');
+    if (input) {
+      input.focus();
+      const dotIdx = currentName.lastIndexOf('.');
+      if (dotIdx > 0) {
+        input.setSelectionRange(0, dotIdx);
+      } else {
+        input.select();
+      }
+    }
+  }, 100);
+}
+
+async function submitRename(oldPath) {
+  const newName = document.getElementById('rename-new-name')?.value?.trim();
+  if (!newName) {
+    toast('Please enter a valid name', 'error');
+    return;
+  }
+
+  // Calculate new path
+  const normalized = oldPath.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  const currentName = parts[parts.length - 1];
+
+  if (newName === currentName) {
+    closeModal();
+    return;
+  }
+
+  parts[parts.length - 1] = newName;
+  const newPath = parts.join('/');
+
+  const result = await api('/files/rename', {
+    method: 'POST',
+    body: { from: oldPath, to: newPath },
+  });
+
+  if (result?.success) {
+    toast(`Renamed to '${newName}'`, 'success');
+    closeModal();
+    loadFileList(fileCurrentPath);
+  } else {
+    toast(result?.error || 'Failed to rename', 'error');
+  }
 }
 
 // ─── Services Page (Custom Systemd Unit Editor & Core Daemons) ─────────────

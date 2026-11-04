@@ -375,7 +375,7 @@ extprocessor lsphp${phpSuffix} {
   path                    /usr/local/lsws/lsphp${phpSuffix}/bin/lsphp
   backlog                 100
   instances               1
-  priority                0
+${systemUser ? `  extUser                 ${systemUser}\n  extGroup                nogroup\n` : ''}  priority                0
   memSoftLimit            2047M
   memHardLimit            2047M
   procSoftLimit           1400

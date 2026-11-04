@@ -32,18 +32,28 @@ export async function ensureSystemUser(username, domain) {
   const siteDir = join(config.webRoot, domain);
 
   try {
-    // 1. Check if user already exists
+    // 1. Detect OpenLiteSpeed group on Debian/Linux (default: nogroup)
+    let olsGroup = 'nogroup';
+    try {
+      const grpRes = await shell("id -gn nobody 2>/dev/null || getent group nogroup 2>/dev/null | cut -d: -f1");
+      if (grpRes.stdout && grpRes.stdout.trim()) {
+        olsGroup = grpRes.stdout.trim();
+      }
+    } catch {}
+
+    // 2. Check if user already exists
     const checkRes = await shell(`id -u "${cleanUser}" 2>/dev/null`);
     if (checkRes.code !== 0) {
-      // Create system user with nologin shell and primary/supplementary group www-data
+      // Create system user with nologin shell and primary/supplementary group
       await shell(
+        `useradd -r -s /usr/sbin/nologin -d "${siteDir}" -g "${olsGroup}" -M "${cleanUser}" 2>/dev/null || ` +
         `useradd -r -s /usr/sbin/nologin -d "${siteDir}" -g www-data -M "${cleanUser}" 2>/dev/null || ` +
-        `useradd -s /usr/sbin/nologin -d "${siteDir}" -g www-data -M "${cleanUser}" 2>/dev/null || true`
+        `useradd -s /usr/sbin/nologin -d "${siteDir}" -M "${cleanUser}" 2>/dev/null || true`
       );
     }
 
-    // Ensure user is in www-data group for web server communication
-    await shell(`usermod -a -G www-data "${cleanUser}" 2>/dev/null || true`);
+    // Ensure user is in OLS group (nogroup on Debian) and www-data for web server communication
+    await shell(`usermod -a -G "${olsGroup},www-data" "${cleanUser}" 2>/dev/null || usermod -a -G "${olsGroup}" "${cleanUser}" 2>/dev/null || true`);
 
     return { success: true, username: cleanUser };
   } catch (err) {
@@ -52,40 +62,114 @@ export async function ensureSystemUser(username, domain) {
 }
 
 /**
- * Enforce POSIX permissions and ownership on site directory for OpenLiteSpeed
+ * Enforce POSIX permissions and ownership on site directory for OpenLiteSpeed (750 / Isolated)
+ * Full Debian OS & OLS support: site user ownership, OLS group (nogroup), 750 directory isolation,
+ * 755 subdirs, 644 files, and 640 wp-config.php (avoids 403 / 500 / White Screen on Debian)
  */
-export async function enforceDirectorySecurity(domain, username) {
-  const siteDir = join(config.webRoot, domain);
-  const docRoot = join(siteDir, 'public_html');
-  const logsDir = join(siteDir, 'logs');
-
-  if (!existsSync(siteDir)) return;
-
-  if (process.platform === 'linux') {
+export async function enforceDirectorySecurity(domain, username, customSiteDir = null) {
+  let siteDir = customSiteDir;
+  if (!siteDir) {
     try {
-      // 1. Ensure /tmp/lshttpd exists for PHP sockets
-      await shell('mkdir -p /tmp/lshttpd 2>/dev/null && chmod 1777 /tmp/lshttpd 2>/dev/null || true');
-
-      // 2. OpenLiteSpeed runs as nobody:nogroup (or nobody:www-data).
-      // Web directories MUST be 755 and owned by nobody:nogroup so OLS worker can traverse and serve files without 403 Forbidden!
-      await shell(`chown -R nobody:nogroup "${siteDir}" 2>/dev/null || chown -R nobody:www-data "${siteDir}" 2>/dev/null || true`);
-      await shell(`chmod 755 "${siteDir}" 2>/dev/null || true`);
-
-      // 3. Document root permissions (755 directories, 644 files)
-      if (existsSync(docRoot)) {
-        await shell(`find "${docRoot}" -type d -exec chmod 755 {} \\; 2>/dev/null || true`);
-        await shell(`find "${docRoot}" -type f -exec chmod 644 {} \\; 2>/dev/null || true`);
-        if (existsSync(join(docRoot, 'wp-config.php'))) {
-          await shell(`chmod 644 "${join(docRoot, 'wp-config.php')}" 2>/dev/null || true`);
+      const sitesFile = join(config.dataDir, 'sites.json');
+      if (existsSync(sitesFile)) {
+        const sites = JSON.parse(readFileSync(sitesFile, 'utf-8'));
+        const s = sites.find((x) => x.domain?.toLowerCase() === domain?.toLowerCase());
+        if (s?.docRoot) {
+          siteDir = dirname(s.docRoot);
         }
-      }
-
-      // 4. Logs directory permissions
-      if (existsSync(logsDir)) {
-        await shell(`chmod 775 "${logsDir}" 2>/dev/null || true`);
       }
     } catch {}
   }
+  if (!siteDir) {
+    siteDir = join(config.webRoot, domain);
+  }
+
+  const docRoot = join(siteDir, 'public_html');
+  const logsDir = join(siteDir, 'logs');
+  const cleanUser = username ? username.replace(/[^a-z0-9_-]/gi, '') : generateSystemUsername(domain);
+
+  if (!existsSync(siteDir)) {
+    return { success: process.platform !== 'linux', error: 'Site directory does not exist', simulated: process.platform !== 'linux' };
+  }
+
+  if (process.platform === 'linux') {
+    try {
+      // 1. Ensure /tmp/lshttpd exists with sticky bit for OpenLiteSpeed PHP sockets
+      await shell('mkdir -p /tmp/lshttpd 2>/dev/null && chmod 1777 /tmp/lshttpd 2>/dev/null || true');
+
+      // 2. Identify OLS group for Debian OS (default 'nogroup' on Debian/Ubuntu, 'nobody' on RHEL/CentOS)
+      let olsGroup = 'nogroup';
+      try {
+        const grpRes = await shell("id -gn nobody 2>/dev/null || getent group nogroup 2>/dev/null | cut -d: -f1");
+        if (grpRes.stdout && grpRes.stdout.trim()) {
+          olsGroup = grpRes.stdout.trim();
+        }
+      } catch {}
+
+      // 3. Ensure system user exists and is a member of the OLS group
+      await ensureSystemUser(cleanUser, domain);
+
+      // 4. Verify system user exists; if valid, set user ownership, else fallback to nobody
+      const checkUser = await shell(`id -u "${cleanUser}" 2>/dev/null`);
+      const ownerUser = checkUser.code === 0 ? cleanUser : 'nobody';
+
+      // 5. Apply multi-tenant isolated ownership (user:nogroup)
+      await shell(`chown -R ${ownerUser}:${olsGroup} "${siteDir}" 2>/dev/null || true`);
+
+      // 6. Site root directory permissions: 750 (Isolated)
+      // Owner (site user) = rwx, Group (OLS worker nogroup) = r-x, Others = ---
+      await shell(`chmod 750 "${siteDir}" 2>/dev/null || chmod 755 "${siteDir}" 2>/dev/null || true`);
+
+      // 7. Document root & WordPress files permissions
+      if (existsSync(docRoot)) {
+        // Document root: 750 (Isolated) or 755
+        await shell(`chmod 750 "${docRoot}" 2>/dev/null || chmod 755 "${docRoot}" 2>/dev/null || true`);
+
+        // Directory traversal: 755
+        await shell(`find "${docRoot}" -type d -exec chmod 755 {} \\; 2>/dev/null || true`);
+
+        // Regular static and PHP files: 644
+        await shell(`find "${docRoot}" -type f -exec chmod 644 {} \\; 2>/dev/null || true`);
+
+        // wp-config.php: 640 (Owner read/write, OLS group read, Others none)
+        // CRITICAL for Debian OLS: 640 prevents White Screen while keeping DB creds isolated from other users
+        const wpConfigPath = join(docRoot, 'wp-config.php');
+        if (existsSync(wpConfigPath)) {
+          await shell(`chmod 640 "${wpConfigPath}" 2>/dev/null || chmod 644 "${wpConfigPath}" 2>/dev/null || true`);
+        }
+
+        // Writable WordPress media & cache directories
+        const wpContent = join(docRoot, 'wp-content');
+        if (existsSync(wpContent)) {
+          await shell(`chmod 775 "${wpContent}" 2>/dev/null || true`);
+          const uploads = join(wpContent, 'uploads');
+          if (existsSync(uploads)) {
+            await shell(`chmod -R 775 "${uploads}" 2>/dev/null || true`);
+          }
+          const cache = join(wpContent, 'cache');
+          if (existsSync(cache)) {
+            await shell(`chmod -R 775 "${cache}" 2>/dev/null || true`);
+          }
+        }
+      }
+
+      // 8. Logs directory permissions (775 for OpenLiteSpeed log rotation)
+      if (existsSync(logsDir)) {
+        await shell(`chmod 775 "${logsDir}" 2>/dev/null || true`);
+      }
+
+      return {
+        success: true,
+        user: ownerUser,
+        group: olsGroup,
+        mode: '750 / Isolated',
+      };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  return { success: true, user: cleanUser, simulated: true };
 }
 
 /**

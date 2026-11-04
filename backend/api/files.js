@@ -158,9 +158,21 @@ export default async function filesRoutes(app) {
 
     try {
       const safeFrom = validatePath(from);
-      const safeTo = validatePath(to);
+      if (!existsSync(safeFrom)) {
+        return reply.code(404).send({ error: 'Source file or directory does not exist' });
+      }
+
+      // If 'to' is just a filename/folder name, keep in same directory
+      const isSimpleName = !to.includes('/') && !to.includes('\\');
+      const safeTo = isSimpleName ? join(dirname(safeFrom), to) : validatePath(to);
+
+      const targetDir = dirname(safeTo);
+      if (!existsSync(targetDir)) {
+        mkdirSync(targetDir, { recursive: true });
+      }
+
       renameSync(safeFrom, safeTo);
-      return { success: true };
+      return { success: true, from: safeFrom, to: safeTo };
     } catch (err) {
       return reply.code(403).send({ error: err.message });
     }

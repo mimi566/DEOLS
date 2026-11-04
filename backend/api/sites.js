@@ -2,7 +2,7 @@
 // DEOLS Sites API — WordPress Site Provisioning & Management
 // ─────────────────────────────────────────────────────────────
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, createReadStream } from 'fs';
 import { join } from 'path';
 import os from 'os';
 import { config } from '../config.js';
@@ -33,6 +33,13 @@ import {
   optimizeWordPressStaticCache,
   checkStaticAssetCaching,
 } from '../services/staticCache.js';
+import {
+  createSiteBackup,
+  listSiteBackups,
+  getSiteBackupFilePath,
+  restoreSiteBackup,
+  deleteSiteBackup,
+} from '../services/siteBackup.js';
 
 const SITES_FILE = join(config.dataDir, 'sites.json');
 
@@ -467,20 +474,116 @@ require_once ABSPATH . 'wp-settings.php';
     }
   });
 
-  // ─── Repair Permissions ─────────────────────────────────
+  // ─── Repair Permissions (750 / Isolated) ────────────────
   app.post('/:domain/repair-permissions', async (request, reply) => {
-    const sites = loadSites();
-    const site = sites.find((s) => s.domain === request.params.domain);
-    if (!site) return reply.code(404).send({ error: 'Site not found' });
+    try {
+      const sites = loadSites();
+      const domain = request.params.domain;
+      const site = sites.find((s) => s.domain.toLowerCase() === domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
 
-    const systemUser = site.systemUser || generateSystemUsername(site.domain);
-    await enforceDirectorySecurity(site.domain, systemUser);
+      // Determine correct site user (from siteUser, systemUser, or generated)
+      const targetUser = site.siteUser || site.systemUser || generateSystemUsername(site.domain);
+      let changed = false;
+      if (!site.siteUser) { site.siteUser = targetUser; changed = true; }
+      if (!site.systemUser) { site.systemUser = targetUser; changed = true; }
+      if (changed) saveSites(sites);
 
-    if (existsSync(join(site.docRoot, 'wp-config.php'))) {
-      await shell(`chmod 600 "${join(site.docRoot, 'wp-config.php')}" 2>/dev/null || true`);
+      // Ensure system user exists on Linux OS with nogroup and www-data
+      await ensureSystemUser(targetUser, site.domain);
+
+      // Enforce 750 / Isolated directory security for Debian and OpenLiteSpeed
+      const repairResult = await enforceDirectorySecurity(site.domain, targetUser);
+
+      // Ensure vhconf.conf has isolated extUser and extGroup configured
+      const vhostConfDir = join(config.vhostsDir, site.domain);
+      const vhconfPath = join(vhostConfDir, 'vhconf.conf');
+
+      if (existsSync(vhconfPath)) {
+        let vhconf = readFileSync(vhconfPath, 'utf-8');
+        if (!vhconf.includes('extUser') && targetUser) {
+          vhconf = vhconf.replace(
+            /(extprocessor\s+lsphp\w+\s*\{[^}]*instances\s+\d+)/s,
+            `$1\n  extUser                 ${targetUser}\n  extGroup                nogroup`
+          );
+          writeFileSync(vhconfPath, vhconf, 'utf-8');
+        }
+      }
+
+      // Restart OLS gracefully so permission changes take effect immediately
+      if (process.platform === 'linux') {
+        await shell(`${config.bin.lswsctrl} restart 2>/dev/null || true`);
+      }
+
+      return {
+        success: true,
+        message: `Permissions repaired (750 / Isolated) for user '${targetUser}' with OpenLiteSpeed Debian support.`,
+        details: repairResult,
+      };
+    } catch (err) {
+      return reply.code(500).send({
+        error: 'Failed to repair permissions',
+        details: err.message,
+      });
     }
+  });
 
-    return { success: true, message: `Permissions repaired for user '${systemUser}'` };
+  // ─── Site Backups: List ──────────────────────────────────
+  app.get('/:domain/backups', async (request, reply) => {
+    try {
+      const { domain } = request.params;
+      const backups = await listSiteBackups(domain);
+      return { success: true, backups };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to list backups', details: err.message });
+    }
+  });
+
+  // ─── Site Backups: Create ────────────────────────────────
+  app.post('/:domain/backups', async (request, reply) => {
+    try {
+      const { domain } = request.params;
+      const backup = await createSiteBackup(domain);
+      return { success: true, message: `Backup created successfully for '${domain}'`, backup };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to create backup', details: err.message });
+    }
+  });
+
+  // ─── Site Backups: Download ──────────────────────────────
+  app.get('/:domain/backups/:filename/download', async (request, reply) => {
+    try {
+      const { domain, filename } = request.params;
+      const filePath = getSiteBackupFilePath(domain, filename);
+      const stream = createReadStream(filePath);
+      reply.header('Content-Disposition', `attachment; filename="${filename}"`);
+      reply.header('Content-Type', 'application/gzip');
+      return reply.send(stream);
+    } catch (err) {
+      return reply.code(404).send({ error: 'Backup file not found', details: err.message });
+    }
+  });
+
+  // ─── Site Backups: Restore ───────────────────────────────
+  app.post('/:domain/backups/:filename/restore', async (request, reply) => {
+    try {
+      const { domain, filename } = request.params;
+      const result = await restoreSiteBackup(domain, filename);
+      return result;
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to restore backup', details: err.message });
+    }
+  });
+
+  // ─── Site Backups: Delete ────────────────────────────────
+  app.delete('/:domain/backups/:filename', async (request, reply) => {
+    try {
+      const { domain, filename } = request.params;
+      const result = await deleteSiteBackup(domain, filename);
+      return result;
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to delete backup', details: err.message });
+    }
   });
 
   // ─── Toggle Site Status ────────────────────────────────
