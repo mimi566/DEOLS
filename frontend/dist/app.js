@@ -971,10 +971,21 @@ function showSiteCredentialsModal(res) {
 }
 
 async function repairPerms(domain) {
-  toast('Repairing permissions (750 / Isolated) for Debian & OpenLiteSpeed...', 'info');
+  toast('Repairing permissions (750 / Isolated) for Debian & OpenLiteSpeed...', 'info', 5000);
   const result = await api(`/sites/${encodeURIComponent(domain)}/repair-permissions`, { method: 'POST' });
-  if (result?.success) toast(result.message || 'Permissions repaired (750 / Isolated)!', 'success');
-  else toast(result?.error || result?.details || 'Failed to repair permissions', 'error');
+  if (result?.success) toast(result.message || 'Permissions repaired (750 / Isolated)!', 'success', 6000);
+  else toast(result?.error || result?.details || 'Failed to repair permissions', 'error', 6000);
+}
+
+async function regenerateWpConfig(domain) {
+  if (!confirm(`Regenerate and upgrade wp-config.php for ${domain} with complete production configuration? Existing database credentials and salts will be preserved.`)) return;
+  toast('Generating full standard wp-config.php configuration...', 'info');
+  const res = await api(`/sites/${encodeURIComponent(domain)}/wp-config/regenerate`, { method: 'POST' });
+  if (res?.success) {
+    toast(res.message || 'wp-config.php upgraded successfully!', 'success');
+  } else {
+    toast(res?.error || res?.details || 'Failed to update wp-config.php', 'error');
+  }
 }
 
 async function deleteSite(domain) {
@@ -1180,6 +1191,9 @@ async function renderSiteManage(container, domain) {
             </button>
             <button class="btn btn-secondary btn-sm" onclick="repairSiteDatabase('${escapeHTML(domain)}')">
               🗄️ Repair Database
+            </button>
+            <button class="btn btn-secondary btn-sm" onclick="regenerateWpConfig('${escapeHTML(domain)}')">
+              ⚙️ Full wp-config.php
             </button>
           </div>
         </div>

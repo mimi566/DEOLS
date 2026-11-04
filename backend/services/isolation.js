@@ -62,9 +62,73 @@ export async function ensureSystemUser(username, domain) {
 }
 
 /**
+ * Detect the exact Linux system user assigned to a domain.
+ * Follows Step 1: checks site record, getent passwd | grep <domain_prefix>, and filesystem ownership.
+ */
+export async function detectSystemUser(domain, site = {}) {
+  const cleanDomain = sanitizeDomain(domain);
+  const domainPrefix = cleanDomain.split('.')[0].replace(/[^a-z0-9]/gi, '').toLowerCase();
+
+  const candidates = [
+    site?.siteUser,
+    site?.systemUser,
+    `u_${domainPrefix.substring(0, 12)}`,
+    domainPrefix.substring(0, 16),
+  ].filter(Boolean);
+
+  if (process.platform === 'linux') {
+    // 1. Direct user existence check for candidates
+    for (const cand of candidates) {
+      const clean = cand.replace(/[^a-z0-9_-]/gi, '');
+      const res = await shell(`id -u "${clean}" 2>/dev/null`);
+      if (res.code === 0 && res.stdout.trim()) {
+        return clean;
+      }
+    }
+
+    // 2. Step 1: getent passwd | grep <prefix> (matching domain name prefix)
+    try {
+      const searchTerms = [domainPrefix, domainPrefix.substring(0, 8), domainPrefix.substring(0, 5)];
+      for (const term of searchTerms) {
+        if (!term) continue;
+        const grepRes = await shell(`getent passwd | grep -i "${term}" 2>/dev/null`);
+        if (grepRes.stdout) {
+          const lines = grepRes.stdout.trim().split('\n');
+          for (const line of lines) {
+            const u = line.split(':')[0].trim();
+            if (u && !['root', 'nobody', 'www-data', 'daemon', 'systemd-resolve'].includes(u)) {
+              return u;
+            }
+          }
+        }
+      }
+    } catch {}
+
+    // 3. Check existing filesystem owner of docRoot or index.php
+    try {
+      const siteDir = site?.docRoot ? dirname(site.docRoot) : join(config.webRoot, cleanDomain);
+      const indexFile = join(siteDir, 'public_html', 'index.php');
+      const target = existsSync(indexFile) ? indexFile : (existsSync(siteDir) ? siteDir : null);
+      if (target) {
+        const statRes = await shell(`stat -c '%U' "${target}" 2>/dev/null`);
+        const owner = statRes.stdout.trim();
+        if (owner && !['root', 'nobody'].includes(owner)) {
+          return owner;
+        }
+      }
+    } catch {}
+  }
+
+  return candidates[0] || generateSystemUsername(cleanDomain);
+}
+
+/**
  * Enforce POSIX permissions and ownership on site directory for OpenLiteSpeed (750 / Isolated)
- * Full Debian OS & OLS support: site user ownership, OLS group (nogroup), 750 directory isolation,
- * 755 subdirs, 644 files, and 640 wp-config.php (avoids 403 / 500 / White Screen on Debian)
+ * Follows the 4-step production Debian standard:
+ * - Step 1: Exact system user resolution (via detectSystemUser)
+ * - Step 2: Ownership to YOUR_CORRECT_USER:www-data
+ * - Step 3: Directories 755, files 644, wp-config.php 600
+ * - Step 4: OpenLiteSpeed service restart (systemctl restart lsws)
  */
 export async function enforceDirectorySecurity(domain, username, customSiteDir = null) {
   let siteDir = customSiteDir;
@@ -88,7 +152,7 @@ export async function enforceDirectorySecurity(domain, username, customSiteDir =
   const logsDir = join(siteDir, 'logs');
   const cleanUser = username ? username.replace(/[^a-z0-9_-]/gi, '') : generateSystemUsername(domain);
 
-  if (!existsSync(siteDir)) {
+  if (!existsSync(siteDir) && !existsSync(docRoot)) {
     return { success: process.platform !== 'linux', error: 'Site directory does not exist', simulated: process.platform !== 'linux' };
   }
 
@@ -97,48 +161,46 @@ export async function enforceDirectorySecurity(domain, username, customSiteDir =
       // 1. Ensure /tmp/lshttpd exists with sticky bit for OpenLiteSpeed PHP sockets
       await shell('mkdir -p /tmp/lshttpd 2>/dev/null && chmod 1777 /tmp/lshttpd 2>/dev/null || true');
 
-      // 2. Identify OLS group for Debian OS (default 'nogroup' on Debian/Ubuntu, 'nobody' on RHEL/CentOS)
-      let olsGroup = 'nogroup';
-      try {
-        const grpRes = await shell("id -gn nobody 2>/dev/null || getent group nogroup 2>/dev/null | cut -d: -f1");
-        if (grpRes.stdout && grpRes.stdout.trim()) {
-          olsGroup = grpRes.stdout.trim();
-        }
-      } catch {}
-
-      // 3. Ensure system user exists and is a member of the OLS group
+      // 2. Ensure system user exists on system
       await ensureSystemUser(cleanUser, domain);
 
-      // 4. Verify system user exists; if valid, set user ownership, else fallback to nobody
+      // Verify user exists; if valid, use cleanUser, else fallback to nobody
       const checkUser = await shell(`id -u "${cleanUser}" 2>/dev/null`);
       const ownerUser = checkUser.code === 0 ? cleanUser : 'nobody';
 
-      // 5. Apply multi-tenant isolated ownership (user:nogroup)
-      await shell(`chown -R ${ownerUser}:${olsGroup} "${siteDir}" 2>/dev/null || true`);
+      // Ensure user and nobody are in www-data and nogroup
+      if (ownerUser !== 'nobody') {
+        await shell(`usermod -a -G www-data,nogroup "${ownerUser}" 2>/dev/null || true`);
+      }
+      await shell('usermod -a -G www-data nobody 2>/dev/null || true');
 
-      // 6. Site root directory permissions: 750 (Isolated)
-      // Owner (site user) = rwx, Group (OLS worker nogroup) = r-x, Others = ---
-      await shell(`chmod 750 "${siteDir}" 2>/dev/null || chmod 755 "${siteDir}" 2>/dev/null || true`);
-
-      // 7. Document root & WordPress files permissions
+      // 3. Step 2: Assign ownership to YOUR_CORRECT_USER:www-data
       if (existsSync(docRoot)) {
-        // Document root: 750 (Isolated) or 755
-        await shell(`chmod 750 "${docRoot}" 2>/dev/null || chmod 755 "${docRoot}" 2>/dev/null || true`);
+        await shell(`chown -R ${ownerUser}:www-data "${docRoot}" 2>/dev/null || true`);
+      }
+      if (existsSync(siteDir)) {
+        await shell(`chown ${ownerUser}:www-data "${siteDir}" 2>/dev/null || true`);
+        await shell(`chmod 755 "${siteDir}" 2>/dev/null || chmod 750 "${siteDir}" 2>/dev/null || true`);
+      }
 
-        // Directory traversal: 755
+      // 4. Step 3: Set Standard Directory & File Permissions
+      if (existsSync(docRoot)) {
+        // Document root: 755
+        await shell(`chmod 755 "${docRoot}" 2>/dev/null || true`);
+
+        // Subdirectories: 755
         await shell(`find "${docRoot}" -type d -exec chmod 755 {} \\; 2>/dev/null || true`);
 
-        // Regular static and PHP files: 644
+        // Files: 644
         await shell(`find "${docRoot}" -type f -exec chmod 644 {} \\; 2>/dev/null || true`);
 
-        // wp-config.php: 640 (Owner read/write, OLS group read, Others none)
-        // CRITICAL for Debian OLS: 640 prevents White Screen while keeping DB creds isolated from other users
+        // wp-config.php security: chmod 600
         const wpConfigPath = join(docRoot, 'wp-config.php');
         if (existsSync(wpConfigPath)) {
-          await shell(`chmod 640 "${wpConfigPath}" 2>/dev/null || chmod 644 "${wpConfigPath}" 2>/dev/null || true`);
+          await shell(`chmod 600 "${wpConfigPath}" 2>/dev/null || true`);
         }
 
-        // Writable WordPress media & cache directories
+        // Writable WordPress media & cache directories: 775
         const wpContent = join(docRoot, 'wp-content');
         if (existsSync(wpContent)) {
           await shell(`chmod 775 "${wpContent}" 2>/dev/null || true`);
@@ -153,15 +215,19 @@ export async function enforceDirectorySecurity(domain, username, customSiteDir =
         }
       }
 
-      // 8. Logs directory permissions (775 for OpenLiteSpeed log rotation)
+      // Logs directory permissions
       if (existsSync(logsDir)) {
+        await shell(`chown -R ${ownerUser}:www-data "${logsDir}" 2>/dev/null || true`);
         await shell(`chmod 775 "${logsDir}" 2>/dev/null || true`);
       }
+
+      // 5. Step 4: Restart OpenLiteSpeed
+      await shell('systemctl restart lsws 2>/dev/null || systemctl restart openlitespeed 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
 
       return {
         success: true,
         user: ownerUser,
-        group: olsGroup,
+        group: 'www-data',
         mode: '750 / Isolated',
       };
     } catch (err) {

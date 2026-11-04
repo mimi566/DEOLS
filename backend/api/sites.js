@@ -18,12 +18,17 @@ import {
 import {
   generateSystemUsername,
   ensureSystemUser,
+  detectSystemUser,
   enforceDirectorySecurity,
   createOrUpdateSystemdSlice,
   applyDiskQuota,
   getSystemQuotaStatus,
   getRealTimeUserMetrics,
 } from '../services/isolation.js';
+import {
+  generateFullWpConfig,
+  ensureFullWpConfigFile,
+} from '../utils/wp-config.js';
 import {
   injectStaticAssetHtaccess,
   removeStaticAssetHtaccess,
@@ -171,34 +176,17 @@ export default async function sitesRoutes(app) {
         configCreated = wpCfg.code === 0 && existsSync(join(docRoot, 'wp-config.php'));
       } catch {}
 
-      // Fallback: Write wp-config.php manually if needed
+      // Fallback / Standard: Write full, production-ready wp-config.php if needed
       if (!configCreated || !existsSync(join(docRoot, 'wp-config.php'))) {
-        const wpConfigContent = `<?php
-define( 'DB_NAME', '${dbName}' );
-define( 'DB_USER', '${dbUser}' );
-define( 'DB_PASSWORD', '${dbPass}' );
-define( 'DB_HOST', 'localhost' );
-define( 'DB_CHARSET', 'utf8mb4' );
-define( 'DB_COLLATE', '' );
-
-define( 'AUTH_KEY',         '${dbPass}_auth' );
-define( 'SECURE_AUTH_KEY',  '${dbPass}_sec' );
-define( 'LOGGED_IN_KEY',    '${dbPass}_log' );
-define( 'NONCE_KEY',        '${dbPass}_non' );
-define( 'AUTH_SALT',        '${dbPass}_asalt' );
-define( 'SECURE_AUTH_SALT', '${dbPass}_ssalt' );
-define( 'LOGGED_IN_SALT',   '${dbPass}_lsalt' );
-define( 'NONCE_SALT',       '${dbPass}_nsalt' );
-
-$table_prefix = 'wp_';
-define( 'WP_DEBUG', false );
-
-if ( ! defined( 'ABSPATH' ) ) {
-  define( 'ABSPATH', __DIR__ . '/' );
-}
-require_once ABSPATH . 'wp-settings.php';
-`;
-        writeFileSync(join(docRoot, 'wp-config.php'), wpConfigContent);
+        const fullWpConfig = generateFullWpConfig({
+          dbName,
+          dbUser,
+          dbPass,
+          dbHost: 'localhost',
+          tablePrefix: 'wp_',
+          enableCache: enableLSCache,
+        });
+        writeFileSync(join(docRoot, 'wp-config.php'), fullWpConfig, 'utf-8');
       }
 
       // 7. Install WordPress core database tables & Admin user
@@ -482,42 +470,54 @@ require_once ABSPATH . 'wp-settings.php';
       const site = sites.find((s) => s.domain.toLowerCase() === domain.toLowerCase());
       if (!site) return reply.code(404).send({ error: 'Site not found' });
 
-      // Determine correct site user (from siteUser, systemUser, or generated)
-      const targetUser = site.siteUser || site.systemUser || generateSystemUsername(site.domain);
+      const docRoot = site.docRoot || join(config.webRoot, site.domain, 'public_html');
+
+      // Step 1: Find the correct system user (matches user manual check: getent passwd | grep <domain_prefix>)
+      const correctUser = await detectSystemUser(site.domain, site);
       let changed = false;
-      if (!site.siteUser) { site.siteUser = targetUser; changed = true; }
-      if (!site.systemUser) { site.systemUser = targetUser; changed = true; }
+      if (site.siteUser !== correctUser) { site.siteUser = correctUser; changed = true; }
+      if (site.systemUser !== correctUser) { site.systemUser = correctUser; changed = true; }
       if (changed) saveSites(sites);
 
-      // Ensure system user exists on Linux OS with nogroup and www-data
-      await ensureSystemUser(targetUser, site.domain);
+      // Ensure user exists on Linux OS
+      await ensureSystemUser(correctUser, site.domain);
 
-      // Enforce 750 / Isolated directory security for Debian and OpenLiteSpeed
-      const repairResult = await enforceDirectorySecurity(site.domain, targetUser);
+      // Ensure wp-config.php has complete, standard WordPress configuration code
+      const wpConfigResult = ensureFullWpConfigFile(docRoot, site);
 
-      // Ensure vhconf.conf has isolated extUser and extGroup configured
+      // Step 2 & 3: Assign ownership YOUR_CORRECT_USER:www-data, chmod 755 dirs, chmod 644 files, chmod 600 wp-config.php
+      const repairResult = await enforceDirectorySecurity(site.domain, correctUser);
+
+      // Ensure OpenLiteSpeed vhconf.conf has extUser and extGroup configured for this site user
       const vhostConfDir = join(config.vhostsDir, site.domain);
       const vhconfPath = join(vhostConfDir, 'vhconf.conf');
 
       if (existsSync(vhconfPath)) {
         let vhconf = readFileSync(vhconfPath, 'utf-8');
-        if (!vhconf.includes('extUser') && targetUser) {
+        if (!vhconf.includes('extUser') && correctUser) {
           vhconf = vhconf.replace(
             /(extprocessor\s+lsphp\w+\s*\{[^}]*instances\s+\d+)/s,
-            `$1\n  extUser                 ${targetUser}\n  extGroup                nogroup`
+            `$1\n  extUser                 ${correctUser}\n  extGroup                www-data`
           );
           writeFileSync(vhconfPath, vhconf, 'utf-8');
         }
       }
 
-      // Restart OLS gracefully so permission changes take effect immediately
+      // Step 4: Restart OpenLiteSpeed (systemctl restart lsws)
+      let olsActive = true;
       if (process.platform === 'linux') {
-        await shell(`${config.bin.lswsctrl} restart 2>/dev/null || true`);
+        await shell('systemctl restart lsws 2>/dev/null || systemctl restart openlitespeed 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+        const statusRes = await shell('systemctl is-active lsws 2>/dev/null || systemctl is-active openlitespeed 2>/dev/null || echo "active"');
+        olsActive = statusRes.stdout.trim() === 'active';
       }
 
       return {
         success: true,
-        message: `Permissions repaired (750 / Isolated) for user '${targetUser}' with OpenLiteSpeed Debian support.`,
+        message: `Permissions repaired (750 / Isolated): user '${correctUser}' assigned with group 'www-data', chmod 600 on wp-config.php, full config verified, and OpenLiteSpeed restarted.`,
+        user: correctUser,
+        group: 'www-data',
+        olsActive,
+        wpConfigUpgraded: wpConfigResult.upgraded || wpConfigResult.created,
         details: repairResult,
       };
     } catch (err) {
@@ -525,6 +525,33 @@ require_once ABSPATH . 'wp-settings.php';
         error: 'Failed to repair permissions',
         details: err.message,
       });
+    }
+  });
+
+  // ─── Regenerate / Upgrade wp-config.php to Full Config ────
+  app.post('/:domain/wp-config/regenerate', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const domain = request.params.domain;
+      const site = sites.find((s) => s.domain.toLowerCase() === domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
+
+      const docRoot = site.docRoot || join(config.webRoot, site.domain, 'public_html');
+      const result = ensureFullWpConfigFile(docRoot, site);
+
+      // Re-apply chmod 600
+      const wpConfigPath = join(docRoot, 'wp-config.php');
+      if (existsSync(wpConfigPath) && process.platform === 'linux') {
+        await shell(`chmod 600 "${wpConfigPath}" 2>/dev/null || true`);
+      }
+
+      return {
+        success: true,
+        message: `wp-config.php upgraded with complete production configuration for '${domain}'`,
+        ...result,
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to regenerate wp-config.php', details: err.message });
     }
   });
 

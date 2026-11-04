@@ -24,7 +24,7 @@ import {
   matchesCron,
   getTaskLogs,
 } from '../backend/services/automation.js';
-import { enforceDirectorySecurity } from '../backend/services/isolation.js';
+import { enforceDirectorySecurity, detectSystemUser } from '../backend/services/isolation.js';
 import {
   createSiteBackup,
   listSiteBackups,
@@ -32,6 +32,11 @@ import {
   deleteSiteBackup,
   getSiteBackupFilePath,
 } from '../backend/services/siteBackup.js';
+import {
+  generateFullWpConfig,
+  parseWpConfig,
+  ensureFullWpConfigFile,
+} from '../backend/utils/wp-config.js';
 
 let passed = 0;
 let failed = 0;
@@ -406,12 +411,76 @@ WantedBy=multi-user.target
   assert(isolatedVhConf.includes('extUser                 u_whitescreente'), 'vhconf specifies extUser for isolated user process');
   assert(isolatedVhConf.includes('extGroup                nogroup'), 'vhconf specifies extGroup nogroup for Debian OLS process');
 
-  // Test enforceDirectorySecurity
+  // Test detectSystemUser (Step 1)
+  const detectedUser = await detectSystemUser(cleanDomain, { siteUser: 'whitescreentestn', systemUser: 'u_whitescreente' });
+  assert(typeof detectedUser === 'string' && detectedUser.length > 0, `detectSystemUser identifies system user: ${detectedUser}`);
+
+  // Test enforceDirectorySecurity (Step 2, 3, 4)
   const secResult = await enforceDirectorySecurity(cleanDomain, 'u_whitescreente');
   assert(secResult.success === true, 'enforceDirectorySecurity completes successfully');
   if (secResult.mode) {
     assert(secResult.mode === '750 / Isolated', 'Permissions enforced in 750 / Isolated mode');
   }
+
+  // Test Full WordPress wp-config.php Generator Method
+  console.log('\n\x1b[33m[13b/15] Testing Full wp-config.php Generator & Auto-Upgrader...\x1b[0m');
+  const fullConfigCode = generateFullWpConfig({
+    dbName: 'wp_relaxmodapk_com',
+    dbUser: 'u_relaxmodapk_co',
+    dbPass: 'eFVU7mJNtknANt5AhZcQ',
+    dbHost: 'localhost',
+  });
+  assert(fullConfigCode.includes('The base configuration for WordPress'), 'wp-config includes official WordPress header documentation');
+  assert(fullConfigCode.includes("define( 'DB_NAME', 'wp_relaxmodapk_com' );"), 'wp-config includes DB_NAME');
+  assert(fullConfigCode.includes("define( 'AUTH_KEY',"), 'wp-config includes AUTH_KEY');
+  assert(fullConfigCode.includes("define( 'NONCE_SALT',"), 'wp-config includes NONCE_SALT');
+  assert(fullConfigCode.includes("define( 'FS_METHOD', 'direct' );"), 'wp-config includes FS_METHOD direct');
+  assert(fullConfigCode.includes("define( 'WP_MEMORY_LIMIT', '256M' );"), 'wp-config includes WP_MEMORY_LIMIT');
+  assert(fullConfigCode.includes("HTTP_X_FORWARDED_PROTO"), 'wp-config includes reverse proxy SSL support');
+  assert(fullConfigCode.length > 2500, `wp-config contains full configuration code (Length: ${fullConfigCode.length} chars)`);
+
+  // Test upgrading existing partial/stub wp-config.php (as reported by user)
+  const wpConfigTestFile = join(docRoot, 'wp-config.php');
+  const userStubConfig = `<?php
+define( 'WP_CACHE', true );
+define( 'DB_NAME', 'wp_relaxmodapk_com' );
+define( 'DB_USER', 'u_relaxmodapk_co' );
+define( 'DB_PASSWORD', 'eFVU7mJNtknANt5AhZcQ' );
+define( 'DB_HOST', 'localhost' );
+define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_COLLATE', '' );
+
+define( 'AUTH_KEY',         'eFVU7mJNtknANt5AhZcQ_auth' );
+define( 'SECURE_AUTH_KEY',  'eFVU7mJNtknANt5AhZcQ_sec' );
+define( 'LOGGED_IN_KEY',    'eFVU7mJNtknANt5AhZcQ_log' );
+define( 'NONCE_KEY',        'eFVU7mJNtknANt5AhZcQ_non' );
+define( 'AUTH_SALT',        'eFVU7mJNtknANt5AhZcQ_asalt' );
+define( 'SECURE_AUTH_SALT', 'eFVU7mJNtknANt5AhZcQ_ssalt' );
+define( 'LOGGED_IN_SALT',   'eFVU7mJNtknANt5AhZcQ_lsalt' );
+define( 'NONCE_SALT',       'eFVU7mJNtknANt5AhZcQ_nsalt' );
+
+$table_prefix = 'wp_';
+define( 'WP_DEBUG', false );
+
+if ( ! defined( 'ABSPATH' ) ) {
+  define( 'ABSPATH', __DIR__ . '/' );
+}
+require_once ABSPATH . 'wp-settings.php';`;
+  writeFileSync(wpConfigTestFile, userStubConfig, 'utf-8');
+
+  // Verify parser detects it as partial/stub
+  const parseBefore = parseWpConfig(userStubConfig);
+  assert(parseBefore.isPartial === true, 'parseWpConfig correctly flags 20-line stub as partial');
+  assert(parseBefore.dbName === 'wp_relaxmodapk_com', 'parseWpConfig extracts existing DB_NAME');
+
+  // Run ensureFullWpConfigFile to upgrade it
+  const upgradeResult = ensureFullWpConfigFile(docRoot, { domain: cleanDomain, dbName: 'wp_relaxmodapk_com' });
+  assert(upgradeResult.upgraded === true, 'ensureFullWpConfigFile upgrades partial wp-config.php');
+  const upgradedContent = readFileSync(wpConfigTestFile, 'utf-8');
+  assert(upgradedContent.includes('FS_METHOD'), 'Upgraded wp-config includes FS_METHOD');
+  assert(upgradedContent.includes("define( 'DB_NAME', 'wp_relaxmodapk_com' );"), 'Upgraded wp-config preserves exact DB_NAME');
+  assert(upgradedContent.includes("define( 'DB_USER', 'u_relaxmodapk_co' );"), 'Upgraded wp-config preserves exact DB_USER');
+  assert(upgradedContent.includes("define( 'DB_PASSWORD', 'eFVU7mJNtknANt5AhZcQ' );"), 'Upgraded wp-config preserves exact DB_PASSWORD');
 
   // ─── STEP 14: Full Site Backup & Snapshot Engine (public_html + DB) ───
   console.log('\n\x1b[33m[14/15] Testing Full Site Backup & Snapshot Engine...\x1b[0m');
