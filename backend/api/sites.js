@@ -63,6 +63,44 @@ function saveSites(sites) {
   writeFileSync(SITES_FILE, JSON.stringify(sites, null, 2));
 }
 
+async function resolveWpCliBin() {
+  let wpBin = config.bin.wp || '/usr/local/bin/wp';
+  if (!existsSync(wpBin)) {
+    if (existsSync('/usr/bin/wp')) {
+      wpBin = '/usr/bin/wp';
+    } else if (process.platform === 'linux') {
+      try {
+        await shell('curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp 2>/dev/null || true');
+        if (existsSync('/usr/local/bin/wp')) wpBin = '/usr/local/bin/wp';
+      } catch {}
+    }
+  }
+  return wpBin;
+}
+
+function resolvePhpCliBin(ver = '83') {
+  const candidates = [
+    `/usr/local/lsws/lsphp${ver}/bin/php`,
+    '/usr/bin/php',
+    '/usr/local/lsws/lsphp83/bin/php',
+    '/usr/local/lsws/lsphp82/bin/php',
+    '/usr/local/lsws/lsphp81/bin/php',
+  ];
+  return candidates.find((p) => existsSync(p)) || null;
+}
+
+async function runWpCli(docRoot, phpVersion = '83', args = []) {
+  const wpBin = await resolveWpCliBin();
+  const phpCliBin = resolvePhpCliBin(phpVersion);
+  const wpEnv = {
+    ...process.env,
+    PATH: `/usr/local/lsws/lsphp${phpVersion}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  };
+  return phpCliBin
+    ? run(phpCliBin, [wpBin, ...args], { cwd: docRoot, env: wpEnv })
+    : run(wpBin, args, { cwd: docRoot, env: wpEnv });
+}
+
 export default async function sitesRoutes(app) {
   // All routes require authentication
   app.addHook('preHandler', app.authenticate);
@@ -133,37 +171,8 @@ export default async function sitesRoutes(app) {
 
       // 4. Ensure WP-CLI binary exists
       // 4. Ensure WP-CLI & PHP CLI binaries exist
-      let wpBin = config.bin.wp || '/usr/local/bin/wp';
-      if (!existsSync(wpBin)) {
-        if (existsSync('/usr/bin/wp')) wpBin = '/usr/bin/wp';
-        else {
-          try {
-            await shell('curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp 2>/dev/null || true');
-            if (existsSync('/usr/local/bin/wp')) wpBin = '/usr/local/bin/wp';
-          } catch {}
-        }
-      }
-
-      const resolvePhpCli = (ver = '83') => {
-        const candidates = [
-          `/usr/local/lsws/lsphp${ver}/bin/php`,
-          '/usr/bin/php',
-          '/usr/local/lsws/lsphp83/bin/php',
-          '/usr/local/lsws/lsphp82/bin/php',
-          '/usr/local/lsws/lsphp81/bin/php',
-        ];
-        return candidates.find((p) => existsSync(p)) || null;
-      };
-      const phpCliBin = resolvePhpCli(phpVersion);
-      const runWp = (args) => {
-        const wpEnv = {
-          ...process.env,
-          PATH: `/usr/local/lsws/lsphp${phpVersion}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
-        };
-        return phpCliBin
-          ? run(phpCliBin, [wpBin, ...args], { cwd: docRoot, env: wpEnv })
-          : run(wpBin, args, { cwd: docRoot, env: wpEnv });
-      };
+      await resolveWpCliBin();
+      const runWp = (args) => runWpCli(docRoot, phpVersion, args);
 
       // 5. Download and extract WordPress core files
       let downloaded = false;
@@ -688,6 +697,137 @@ export default async function sitesRoutes(app) {
       };
     } catch (err) {
       return reply.code(500).send({ error: 'Failed to repair WordPress core & vhost', details: err.message });
+    }
+  });
+
+  // ─── WordPress Admin Users: List ────────────────────────
+  app.get('/:domain/wp-users', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const site = sites.find((s) => s.domain.toLowerCase() === request.params.domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
+
+      const docRoot = site.docRoot || join(config.webRoot, site.domain, 'public_html');
+      if (!existsSync(join(docRoot, 'wp-load.php'))) {
+        return { success: true, users: [], warning: 'WordPress is not installed in this document root yet.' };
+      }
+
+      const res = await runWpCli(docRoot, site.phpVersion || '83', [
+        'user', 'list',
+        '--format=json',
+        '--fields=ID,user_login,user_email,display_name,roles',
+        `--path=${docRoot}`,
+        '--allow-root',
+      ]);
+
+      if (res.code !== 0) {
+        return reply.code(500).send({ error: 'Failed to list WordPress users', details: res.stderr || res.stdout });
+      }
+
+      let users = [];
+      try {
+        users = JSON.parse(res.stdout || '[]');
+      } catch {
+        users = [];
+      }
+
+      return { success: true, users };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to list WordPress users', details: err.message });
+    }
+  });
+
+  // ─── WordPress Admin Users: Create ──────────────────────
+  app.post('/:domain/wp-users', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const site = sites.find((s) => s.domain.toLowerCase() === request.params.domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
+
+      const { username, email, password, role = 'administrator' } = request.body || {};
+      if (!username || !email || !password) {
+        return reply.code(400).send({ error: 'Username, email, and password are required' });
+      }
+
+      const cleanUser = username.trim().replace(/[^a-zA-Z0-9._-]/g, '');
+      if (!cleanUser) return reply.code(400).send({ error: 'Invalid username' });
+      if (password.length < 6) return reply.code(400).send({ error: 'Password must be at least 6 characters' });
+
+      const allowedRoles = ['administrator', 'editor', 'author', 'contributor', 'subscriber'];
+      const safeRole = allowedRoles.includes(role) ? role : 'administrator';
+
+      const docRoot = site.docRoot || join(config.webRoot, site.domain, 'public_html');
+      const res = await runWpCli(docRoot, site.phpVersion || '83', [
+        'user', 'create',
+        cleanUser,
+        email.trim(),
+        `--role=${safeRole}`,
+        `--user_pass=${password}`,
+        `--path=${docRoot}`,
+        '--allow-root',
+      ]);
+
+      if (res.code !== 0) {
+        return reply.code(400).send({
+          error: 'Failed to create WordPress user',
+          details: res.stderr || res.stdout,
+        });
+      }
+
+      return {
+        success: true,
+        message: `WordPress user '${cleanUser}' (${safeRole}) created successfully!`,
+        user: { username: cleanUser, email: email.trim(), role: safeRole },
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to create WordPress user', details: err.message });
+    }
+  });
+
+  // ─── WordPress Admin Users: Edit Password ───────────────
+  app.put('/:domain/wp-users/:userId/password', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const idx = sites.findIndex((s) => s.domain.toLowerCase() === request.params.domain.toLowerCase());
+      if (idx === -1) return reply.code(404).send({ error: 'Site not found' });
+
+      const site = sites[idx];
+      const { userId } = request.params;
+      const { password, username } = request.body || {};
+
+      if (!password || password.length < 6) {
+        return reply.code(400).send({ error: 'Password must be at least 6 characters' });
+      }
+
+      const targetUser = String(userId).replace(/[^a-zA-Z0-9._-]/g, '');
+      const docRoot = site.docRoot || join(config.webRoot, site.domain, 'public_html');
+
+      const res = await runWpCli(docRoot, site.phpVersion || '83', [
+        'user', 'update',
+        targetUser,
+        `--user_pass=${password}`,
+        `--path=${docRoot}`,
+        '--allow-root',
+      ]);
+
+      if (res.code !== 0) {
+        return reply.code(400).send({
+          error: 'Failed to update WordPress user password',
+          details: res.stderr || res.stdout,
+        });
+      }
+
+      if (username && site.adminUser && username === site.adminUser) {
+        sites[idx].adminPassword = password;
+        saveSites(sites);
+      }
+
+      return {
+        success: true,
+        message: `Password updated successfully for WordPress user '${username || targetUser}'!`,
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to update WordPress user password', details: err.message });
     }
   });
 

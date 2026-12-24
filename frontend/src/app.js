@@ -1114,6 +1114,7 @@ async function renderSiteManage(container, domain) {
         <button class="site-tab-btn" data-tab="limits">⚡ Resource Limits</button>
         <button class="site-tab-btn" data-tab="vhost">Vhost</button>
         <button class="site-tab-btn" data-tab="databases">Databases</button>
+        <button class="site-tab-btn" data-tab="wp-users">👤 WP Users</button>
         <button class="site-tab-btn" data-tab="cache">OLS Cache</button>
         <button class="site-tab-btn" data-tab="ssl">SSL/TLS</button>
         <button class="site-tab-btn" data-tab="security">Security</button>
@@ -1823,6 +1824,64 @@ async function renderSiteManage(container, domain) {
         </div>
       </div>
 
+      <!-- 10b. WORDPRESS ADMIN USERS TAB PANE -->
+      <div class="site-tab-pane" id="pane-wp-users">
+        <div class="site-manage-card">
+          <div class="site-manage-card-header">
+            <h3 class="site-manage-card-title">Add New WordPress Admin / User</h3>
+          </div>
+          <div class="flex flex-col gap-4">
+            <div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+              <div class="form-group">
+                <label class="form-label" style="font-weight:600;font-size:0.85rem;color:var(--text-secondary);margin-bottom:6px;display:block;">Username *</label>
+                <input type="text" id="wp-new-user-login" class="input" placeholder="e.g. newadmin" style="width:100%;">
+              </div>
+              <div class="form-group">
+                <label class="form-label" style="font-weight:600;font-size:0.85rem;color:var(--text-secondary);margin-bottom:6px;display:block;">Email *</label>
+                <input type="email" id="wp-new-user-email" class="input" placeholder="admin@${escapeHTML(domain)}" style="width:100%;">
+              </div>
+            </div>
+            <div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+              <div class="form-group">
+                <label class="form-label" style="font-weight:600;font-size:0.85rem;color:var(--text-secondary);margin-bottom:6px;display:block;">Role</label>
+                <select id="wp-new-user-role" class="input" style="width:100%;">
+                  <option value="administrator" selected>Administrator</option>
+                  <option value="editor">Editor</option>
+                  <option value="author">Author</option>
+                  <option value="contributor">Contributor</option>
+                  <option value="subscriber">Subscriber</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label" style="font-weight:600;font-size:0.85rem;color:var(--text-secondary);margin-bottom:6px;display:block;">Password *</label>
+                <input type="text" id="wp-new-user-pass" class="input" placeholder="Enter strong password" style="width:100%;">
+                <div class="flex justify-between items-center mt-2">
+                  <a href="javascript:void(0)" onclick="generateWpUserPass('wp-new-user-pass')" style="font-size:12px;color:var(--color-primary);text-decoration:none;font-weight:500;">
+                    Generate strong password
+                  </a>
+                  <button class="btn btn-primary btn-sm" id="btn-create-wp-user" onclick="createSiteWpUser('${escapeHTML(domain)}')">
+                    + Create WP User
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="site-manage-card">
+          <div class="site-manage-card-header flex justify-between items-center">
+            <div>
+              <h3 class="site-manage-card-title">Existing WordPress Users</h3>
+              <p class="text-muted text-xs" style="margin:4px 0 0 0;">Manage existing WordPress accounts and reset passwords directly.</p>
+            </div>
+            <button class="btn btn-secondary btn-sm" onclick="loadSiteWpUsers('${escapeHTML(domain)}')">🔄 Refresh</button>
+          </div>
+          <div id="site-wp-users-container" style="margin-top:12px;">
+            <p class="text-muted text-sm">Loading WordPress users…</p>
+          </div>
+        </div>
+      </div>
+
       <!-- 11. LOGS TAB PANE -->
       <div class="site-tab-pane" id="pane-logs">
         <div class="site-manage-card">
@@ -1861,6 +1920,7 @@ async function renderSiteManage(container, domain) {
       if (tabName === 'logs') loadSiteLogs(domain, currentSiteLogType);
       if (tabName === 'cache') loadSiteStaticCache(domain);
       if (tabName === 'backups') loadSiteBackups(domain);
+      if (tabName === 'wp-users') loadSiteWpUsers(domain);
     });
   });
 
@@ -2454,6 +2514,154 @@ async function deleteSiteBackup(domain, filename) {
     loadSiteBackups(domain);
   } else {
     toast(res?.error || 'Failed to delete backup', 'error');
+  }
+}
+
+// ─── WordPress Admin Users Management ───────────────────────
+
+function generateWpUserPass(inputId) {
+  const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*';
+  let pass = '';
+  for (let i = 0; i < 16; i++) {
+    pass += chars[Math.floor(Math.random() * chars.length)];
+  }
+  const el = document.getElementById(inputId);
+  if (el) el.value = pass;
+}
+
+async function loadSiteWpUsers(domain) {
+  const container = document.getElementById('site-wp-users-container');
+  if (!container) return;
+  container.innerHTML = '<p class="text-muted text-sm">Loading WordPress users…</p>';
+
+  const res = await api(`/sites/${encodeURIComponent(domain)}/wp-users`);
+  if (!res || !res.success) {
+    container.innerHTML = `<div class="empty-state"><p class="text-danger text-sm">${escapeHTML(res?.error || res?.details || 'Failed to load WordPress users')}</p></div>`;
+    return;
+  }
+
+  const users = res.users || [];
+  if (!users.length) {
+    container.innerHTML = `<div class="empty-state"><p class="text-muted text-sm">${escapeHTML(res.warning || 'No WordPress users found.')}</p></div>`;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Username</th>
+            <th>Email</th>
+            <th>Role</th>
+            <th style="text-align:right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${users.map((u) => {
+            const rolesStr = Array.isArray(u.roles) ? u.roles.join(', ') : String(u.roles || '');
+            const isAdmin = rolesStr.toLowerCase().includes('administrator');
+            return `
+              <tr>
+                <td class="text-mono text-sm">#${escapeHTML(String(u.ID))}</td>
+                <td><strong>${escapeHTML(u.user_login)}</strong></td>
+                <td class="text-sm text-muted">${escapeHTML(u.user_email)}</td>
+                <td><span class="badge ${isAdmin ? 'badge-success' : 'badge-neutral'}">${escapeHTML(rolesStr || 'user')}</span></td>
+                <td style="text-align:right;">
+                  <button class="btn btn-sm btn-secondary" onclick="showEditWpUserPassModal('${escapeHTML(domain)}', '${escapeHTML(String(u.ID))}', '${escapeHTML(u.user_login)}')">
+                    🔑 Edit Password
+                  </button>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function createSiteWpUser(domain) {
+  const username = document.getElementById('wp-new-user-login')?.value?.trim();
+  const email = document.getElementById('wp-new-user-email')?.value?.trim();
+  const role = document.getElementById('wp-new-user-role')?.value || 'administrator';
+  const password = document.getElementById('wp-new-user-pass')?.value;
+
+  if (!username || !email || !password) {
+    toast('Username, email, and password are required', 'error');
+    return;
+  }
+  if (password.length < 6) {
+    toast('Password must be at least 6 characters', 'error');
+    return;
+  }
+
+  const btn = document.getElementById('btn-create-wp-user');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Creating…';
+  }
+
+  const res = await api(`/sites/${encodeURIComponent(domain)}/wp-users`, {
+    method: 'POST',
+    body: { username, email, role, password },
+  });
+
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = '+ Create WP User';
+  }
+
+  if (res?.success) {
+    toast(res.message || `User '${username}' created!`, 'success');
+    document.getElementById('wp-new-user-login').value = '';
+    document.getElementById('wp-new-user-email').value = '';
+    document.getElementById('wp-new-user-pass').value = '';
+    loadSiteWpUsers(domain);
+  } else {
+    toast(res?.error || res?.details || 'Failed to create WordPress user', 'error', 6000);
+  }
+}
+
+function showEditWpUserPassModal(domain, userId, username) {
+  showModal(`Edit Password — ${username}`, `
+    <div class="form-group mb-3">
+      <label class="form-label" style="font-weight:600;font-size:0.85rem;margin-bottom:6px;display:block;">WordPress Username</label>
+      <input type="text" class="input" value="${escapeHTML(username)}" readonly style="background:var(--bg-secondary);cursor:not-allowed;width:100%;">
+    </div>
+    <div class="form-group">
+      <label class="form-label" style="font-weight:600;font-size:0.85rem;margin-bottom:6px;display:block;">New Password</label>
+      <input type="text" id="wp-edit-user-pass" class="input" placeholder="Enter new password (min 6 chars)" style="width:100%;">
+      <div class="mt-2">
+        <a href="javascript:void(0)" onclick="generateWpUserPass('wp-edit-user-pass')" style="font-size:12px;color:var(--color-primary);text-decoration:none;font-weight:500;">
+          Generate strong password
+        </a>
+      </div>
+    </div>
+  `, `
+    <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-primary" onclick="submitEditWpUserPass('${escapeHTML(domain)}', '${escapeHTML(userId)}', '${escapeHTML(username)}')">Update Password</button>
+  `);
+}
+
+async function submitEditWpUserPass(domain, userId, username) {
+  const password = document.getElementById('wp-edit-user-pass')?.value;
+  if (!password || password.length < 6) {
+    toast('Password must be at least 6 characters', 'error');
+    return;
+  }
+
+  const res = await api(`/sites/${encodeURIComponent(domain)}/wp-users/${encodeURIComponent(userId)}/password`, {
+    method: 'PUT',
+    body: { password, username },
+  });
+
+  if (res?.success) {
+    toast(res.message || `Password updated for '${username}'!`, 'success');
+    closeModal();
+  } else {
+    toast(res?.error || res?.details || 'Failed to update password', 'error', 6000);
   }
 }
 
