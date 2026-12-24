@@ -204,6 +204,13 @@ export async function enforceDirectorySecurity(domain, username, customSiteDir =
           await shell(`chmod 600 "${wpConfigPath}" 2>/dev/null || true`);
         }
 
+        // .htaccess: ensure it exists and is 664 (user:www-data) so LiteSpeed Cache & WP Permalinks can write to it
+        const htaccessPath = join(docRoot, '.htaccess');
+        if (!existsSync(htaccessPath)) {
+          try { writeFileSync(htaccessPath, '', 'utf-8'); } catch {}
+        }
+        await shell(`chown ${ownerUser}:www-data "${htaccessPath}" 2>/dev/null && chmod 664 "${htaccessPath}" 2>/dev/null || true`);
+
         // Writable WordPress wp-content (plugins, themes, upgrade, uploads, cache, languages)
         // Uses 2775 (setgid + group write) on dirs and 664 on files with user:www-data so both site user & OLS/PHP can install/delete plugins
         const wpContent = join(docRoot, 'wp-content');
@@ -304,6 +311,13 @@ export async function fixWordPressPluginPermissions(domain, username, customSite
         await shell(`find "${wpContent}" -type d -exec chmod 2775 {} \\; 2>/dev/null || true`);
         await shell(`find "${wpContent}" -type f -exec chmod 664 {} \\; 2>/dev/null || true`);
       }
+
+      // Also ensure .htaccess is writable (664 user:www-data) for LiteSpeed Cache & WP Permalinks
+      const htaccessPath = join(docRoot, '.htaccess');
+      if (!existsSync(htaccessPath)) {
+        try { writeFileSync(htaccessPath, '', 'utf-8'); } catch {}
+      }
+      await shell(`chown ${ownerUser}:www-data "${htaccessPath}" 2>/dev/null && chmod 664 "${htaccessPath}" 2>/dev/null || true`);
 
       await shell('systemctl restart lsws 2>/dev/null || systemctl restart openlitespeed 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
 
