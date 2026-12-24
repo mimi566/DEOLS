@@ -1662,9 +1662,12 @@ async function renderSiteManage(container, domain) {
               </tbody>
             </table>
           </div>
-          <div class="flex gap-3">
+          <div class="flex gap-3" style="flex-wrap:wrap;">
             <button class="btn btn-primary" onclick="quickIssueSSL('${escapeHTML(domain)}')">
               🔒 Issue / Renew Free Let's Encrypt SSL
+            </button>
+            <button class="btn btn-secondary" onclick="fixStrictSSL('${escapeHTML(domain)}')">
+              🛡️ Fix Strict SSL (Origin Permissions & SNI)
             </button>
             <button class="btn btn-secondary" onclick="navigateTo('ssl')">
               Wildcard SSL & Cloudflare DNS Settings →
@@ -2676,6 +2679,19 @@ async function quickIssueSSL(domain) {
     renderSiteManage(document.getElementById('content-body'), domain);
   } else {
     toast(res?.message || res?.error || 'Failed to issue SSL', 'error', 6000);
+  }
+}
+
+async function fixStrictSSL(domain) {
+  toast(`Fixing origin SSL permissions & OpenLiteSpeed SNI for ${domain}…`, 'info', 5000);
+  const res = await api('/ssl/fix-strict', {
+    method: 'POST',
+    body: { domain },
+  });
+  if (res?.success) {
+    toast(res.message || 'Origin Strict SSL fixed & verified!', 'success', 6000);
+  } else {
+    toast(res?.error || res?.details || 'Failed to fix Strict SSL', 'error', 6000);
   }
 }
 

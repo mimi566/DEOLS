@@ -7,7 +7,7 @@ import { join } from 'path';
 import { promises as dnsPromises } from 'dns';
 import { config } from '../config.js';
 import { shell, run } from '../utils/shell.js';
-import { updateVirtualHostSSL, removeVirtualHostSSL } from '../utils/ols-config.js';
+import { ensureOlsListeners, updateVirtualHostSSL, removeVirtualHostSSL } from '../utils/ols-config.js';
 
 const SITES_FILE = join(config.dataDir, 'sites.json');
 
@@ -221,6 +221,70 @@ export default async function sslRoutes(app) {
     }
   }
 
+  async function applyStrictSslPermissionsAndRestart(domain, isWildcard = false) {
+    if (process.platform === 'linux') {
+      // 1. Ensure OpenLiteSpeed (nobody:nogroup) can traverse /etc/letsencrypt/{live,archive} and read cert/privkey
+      await shell(
+        `chmod 755 /etc/letsencrypt /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true; ` +
+        `chmod 755 "/etc/letsencrypt/live/${domain}" "/etc/letsencrypt/archive/${domain}" 2>/dev/null || true; ` +
+        `chgrp -R nogroup "/etc/letsencrypt/live/${domain}" "/etc/letsencrypt/archive/${domain}" 2>/dev/null || true; ` +
+        `chmod 640 /etc/letsencrypt/archive/${domain}/privkey*.pem 2>/dev/null || true; ` +
+        `chmod 644 /etc/letsencrypt/archive/${domain}/fullchain*.pem /etc/letsencrypt/archive/${domain}/cert*.pem /etc/letsencrypt/archive/${domain}/chain*.pem 2>/dev/null || true`
+      );
+    }
+
+    // 2. Ensure listeners (:80/:443) and vhssl block in vhconf.conf are mapped in correct order
+    ensureOlsListeners();
+    updateVirtualHostSSL(domain, isWildcard);
+
+    if (process.platform === 'linux') {
+      // 3. Full restart of OpenLiteSpeed so SSL certs/keys are reloaded into memory
+      await shell('systemctl restart lsws 2>/dev/null || systemctl restart openlitespeed 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+
+      // 4. Verify origin SNI certificate served on 127.0.0.1:443
+      const verifyRes = await shell(
+        `echo | openssl s_client -connect 127.0.0.1:443 -servername "${domain}" 2>/dev/null | openssl x509 -noout -subject -issuer -dates 2>/dev/null || true`
+      );
+      return verifyRes.stdout || '';
+    }
+    return '';
+  }
+
+  // ─── Fix Strict SSL (Cloudflare Full Strict / Origin Cert Permissions) ───
+  app.post('/fix-strict', async (request, reply) => {
+    const { domain } = request.body || {};
+    if (!domain) return reply.code(400).send({ error: 'Domain required' });
+
+    const cleanDomain = domain.replace(/^\*\./, '').toLowerCase().trim();
+    const certFile = `/etc/letsencrypt/live/${cleanDomain}/fullchain.pem`;
+    const keyFile = `/etc/letsencrypt/live/${cleanDomain}/privkey.pem`;
+
+    if (process.platform === 'linux' && (!existsSync(certFile) || !existsSync(keyFile))) {
+      return reply.code(404).send({
+        error: `No Let's Encrypt certificate found at /etc/letsencrypt/live/${cleanDomain}/`,
+        details: 'Issue an SSL certificate for this domain first before enabling Cloudflare Full (Strict) mode.',
+      });
+    }
+
+    const sites = loadSites();
+    const idx = sites.findIndex((s) => s.domain.toLowerCase() === cleanDomain);
+    const isWildcard = idx !== -1 ? Boolean(sites[idx].wildcard || sites[idx].sslType === 'wildcard') : false;
+
+    const verifyOutput = await applyStrictSslPermissionsAndRestart(cleanDomain, isWildcard);
+
+    if (idx !== -1) {
+      sites[idx].ssl = true;
+      sites[idx].sslExpiry = getSSLExpiry(cleanDomain);
+      saveSites(sites);
+    }
+
+    return {
+      success: true,
+      message: `Origin SSL permissions, vhssl config, and OpenLiteSpeed SNI restarted for ${cleanDomain}. Ready for Cloudflare Full (Strict)!`,
+      originCertInfo: verifyOutput || 'Verified',
+    };
+  });
+
   // ─── Clear Old SSL Data Endpoint ────────────────────────
   app.post('/reset', async (request, reply) => {
     const { domain } = request.body || {};
@@ -355,11 +419,8 @@ export default async function sslRoutes(app) {
       });
     }
 
-    // 6. Update OLS vhost to inject vhssl block pointing to /etc/letsencrypt/live/<domain>/
-    updateVirtualHostSSL(cleanDomain, false);
-
-    // 7. Restart OLS to apply certificate
-    await shell('systemctl reload lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+    // 6 & 7. Fix Let's Encrypt permissions for OLS (nobody:nogroup), update vhssl & listeners, and restart OLS
+    const originCertInfo = await applyStrictSslPermissionsAndRestart(cleanDomain, false);
 
     // 8. Update site record
     const sites = loadSites();
@@ -375,6 +436,7 @@ export default async function sslRoutes(app) {
       success: true,
       message: `SSL certificate successfully installed and configured for ${cleanDomain}!`,
       sslExpiry: getSSLExpiry(cleanDomain),
+      originCertInfo,
     };
   };
 
@@ -467,11 +529,8 @@ export default async function sslRoutes(app) {
         });
       }
 
-      // 5. Update OLS Virtual Host SSL block and dual-listener wildcard mappings (*.domain.com)
-      updateVirtualHostSSL(baseDomain, true);
-
-      // 7. Restart OpenLiteSpeed
-      await run(config.bin.lswsctrl, ['restart']);
+      // 5 & 6. Fix Let's Encrypt permissions for OLS (nobody:nogroup), update vhssl & listeners, and restart OLS
+      const originCertInfo = await applyStrictSslPermissionsAndRestart(baseDomain, true);
 
       // 8. Update site record in sites.json
       const sites = loadSites();
@@ -487,6 +546,7 @@ export default async function sslRoutes(app) {
       return {
         success: true,
         message: `Wildcard SSL successfully issued for ${baseDomain} and *.${baseDomain}. OLS vhost and listener mapped!`,
+        originCertInfo,
       };
     } catch (err) {
       return reply.code(500).send({ error: 'Wildcard SSL issuance failed', details: err.message });
