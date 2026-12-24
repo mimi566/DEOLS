@@ -262,3 +262,38 @@ export function ensureFullWpConfigFile(docRoot, site = {}) {
   return { created: false, path: wpConfigPath };
 }
 
+/**
+ * Ensure define( 'FS_METHOD', 'direct' ) is present in wp-config.php
+ * so WordPress can install, update, and delete plugins/themes directly without FTP prompts or permission errors.
+ */
+export function ensureDirectFsMethod(docRoot) {
+  const wpConfigPath = join(docRoot, 'wp-config.php');
+  if (!existsSync(wpConfigPath)) return { updated: false, reason: 'wp-config.php not found' };
+
+  let content = readFileSync(wpConfigPath, 'utf-8');
+  if (/define\s*\(\s*['"]FS_METHOD['"]/.test(content)) {
+    // Update to 'direct' if it was set to something else
+    const updated = content.replace(
+      /define\s*\(\s*['"]FS_METHOD['"]\s*,\s*['"][^'"]*['"]\s*\)\s*;/,
+      "define( 'FS_METHOD', 'direct' );"
+    );
+    if (updated !== content) {
+      writeFileSync(wpConfigPath, updated, 'utf-8');
+      return { updated: true, path: wpConfigPath };
+    }
+    return { updated: false, alreadySet: true, path: wpConfigPath };
+  }
+
+  const fsLine = "\n/** Direct Filesystem Method for Plugin/Theme Install & Removal */\ndefine( 'FS_METHOD', 'direct' );\n";
+  if (content.includes("/* That's all, stop editing!")) {
+    content = content.replace("/* That's all, stop editing!", `${fsLine}\n/* That's all, stop editing!`);
+  } else if (content.includes("if ( ! defined( 'ABSPATH' ) )")) {
+    content = content.replace("if ( ! defined( 'ABSPATH' ) )", `${fsLine}\nif ( ! defined( 'ABSPATH' ) )`);
+  } else {
+    content += fsLine;
+  }
+
+  writeFileSync(wpConfigPath, content, 'utf-8');
+  return { updated: true, path: wpConfigPath };
+}
+

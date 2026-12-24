@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────────────────────
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, createReadStream } from 'fs';
-import { join } from 'path';
+import { join, dirname } from 'path';
 import os from 'os';
 import { config } from '../config.js';
 import { shell, run, sanitizeDomain, isValidDomain } from '../utils/shell.js';
@@ -20,6 +20,7 @@ import {
   ensureSystemUser,
   detectSystemUser,
   enforceDirectorySecurity,
+  fixWordPressPluginPermissions,
   createOrUpdateSystemdSlice,
   applyDiskQuota,
   getSystemQuotaStatus,
@@ -28,6 +29,7 @@ import {
 import {
   generateFullWpConfig,
   ensureFullWpConfigFile,
+  ensureDirectFsMethod,
 } from '../utils/wp-config.js';
 import {
   injectStaticAssetHtaccess,
@@ -187,6 +189,9 @@ export default async function sitesRoutes(app) {
           enableCache: enableLSCache,
         });
         writeFileSync(join(docRoot, 'wp-config.php'), fullWpConfig, 'utf-8');
+      } else {
+        // Ensure FS_METHOD = 'direct' is set even when wp-cli created wp-config.php
+        ensureDirectFsMethod(docRoot);
       }
 
       // 7. Install WordPress core database tables & Admin user
@@ -552,6 +557,40 @@ export default async function sitesRoutes(app) {
       };
     } catch (err) {
       return reply.code(500).send({ error: 'Failed to regenerate wp-config.php', details: err.message });
+    }
+  });
+
+  // ─── Fix WordPress Plugin Install / Delete Permissions ───
+  app.post('/:domain/fix-plugin-permissions', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const domain = request.params.domain;
+      const site = sites.find((s) => s.domain.toLowerCase() === domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
+
+      const correctUser = await detectSystemUser(site.domain, site);
+      let changed = false;
+      if (site.siteUser !== correctUser) { site.siteUser = correctUser; changed = true; }
+      if (site.systemUser !== correctUser) { site.systemUser = correctUser; changed = true; }
+      if (changed) saveSites(sites);
+
+      const siteDir = site.docRoot ? dirname(site.docRoot) : join(config.webRoot, site.domain);
+      const result = await fixWordPressPluginPermissions(site.domain, correctUser, siteDir);
+
+      if (!result.success) {
+        return reply.code(500).send({ error: result.error || 'Failed to fix plugin permissions' });
+      }
+
+      return {
+        success: true,
+        message: `Plugin install/delete permissions fixed for '${site.domain}' (user: '${result.user}', group: 'www-data', wp-content dirs: 2775, files: 664, FS_METHOD: direct).`,
+        ...result,
+      };
+    } catch (err) {
+      return reply.code(500).send({
+        error: 'Failed to fix plugin permissions',
+        details: err.message,
+      });
     }
   });
 

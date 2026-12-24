@@ -988,6 +988,16 @@ async function regenerateWpConfig(domain) {
   }
 }
 
+async function fixPluginPermissions(domain) {
+  toast(`Fixing WordPress plugin & theme folder permissions for ${domain}...`, 'info', 5000);
+  const res = await api(`/sites/${encodeURIComponent(domain)}/fix-plugin-permissions`, { method: 'POST' });
+  if (res?.success) {
+    toast(res.message || 'Plugin install/delete permissions fixed!', 'success', 6000);
+  } else {
+    toast(res?.error || res?.details || 'Failed to fix plugin permissions', 'error', 6000);
+  }
+}
+
 async function deleteSite(domain) {
   if (!confirm(`Delete site ${domain}? This cannot be undone.`)) return;
   const result = await api(`/sites/${domain}?removeFiles=true&removeDatabase=true`, { method: 'DELETE' });
@@ -1179,6 +1189,9 @@ async function renderSiteManage(container, domain) {
           <div class="flex gap-3" style="flex-wrap:wrap;">
             <button class="btn btn-secondary btn-sm" onclick="repairPerms('${escapeHTML(domain)}')">
               🛠️ Repair Permissions (750 / Isolated)
+            </button>
+            <button class="btn btn-secondary btn-sm" onclick="fixPluginPermissions('${escapeHTML(domain)}')">
+              🔌 Fix Plugin Install / Delete
             </button>
             <button class="btn btn-secondary btn-sm" onclick="takeSiteBackupNow('${escapeHTML(domain)}')">
               📦 Take Backup Now

@@ -24,7 +24,7 @@ import {
   matchesCron,
   getTaskLogs,
 } from '../backend/services/automation.js';
-import { enforceDirectorySecurity, detectSystemUser } from '../backend/services/isolation.js';
+import { enforceDirectorySecurity, detectSystemUser, fixWordPressPluginPermissions } from '../backend/services/isolation.js';
 import {
   createSiteBackup,
   listSiteBackups,
@@ -36,6 +36,7 @@ import {
   generateFullWpConfig,
   parseWpConfig,
   ensureFullWpConfigFile,
+  ensureDirectFsMethod,
 } from '../backend/utils/wp-config.js';
 
 let passed = 0;
@@ -409,7 +410,7 @@ WantedBy=multi-user.target
   console.log('\n\x1b[33m[13/15] Testing Debian & OpenLiteSpeed 750 / Isolated Permissions...\x1b[0m');
   const isolatedVhConf = generateCyberpanelVhConf(cleanDomain, docRoot, logsDir, '83', true, 'u_whitescreente');
   assert(isolatedVhConf.includes('extUser                 u_whitescreente'), 'vhconf specifies extUser for isolated user process');
-  assert(isolatedVhConf.includes('extGroup                nogroup'), 'vhconf specifies extGroup nogroup for Debian OLS process');
+  assert(isolatedVhConf.includes('extGroup                www-data'), 'vhconf specifies extGroup www-data for Debian OLS process');
 
   // Test detectSystemUser (Step 1)
   const detectedUser = await detectSystemUser(cleanDomain, { siteUser: 'whitescreentestn', systemUser: 'u_whitescreente' });
@@ -421,6 +422,22 @@ WantedBy=multi-user.target
   if (secResult.mode) {
     assert(secResult.mode === '750 / Isolated', 'Permissions enforced in 750 / Isolated mode');
   }
+
+  // Test fixWordPressPluginPermissions
+  console.log('\n\x1b[33m[13a/15] Testing WordPress Plugin Install / Delete Permissions Fix...\x1b[0m');
+  const wpCliSample = `<?php\ndefine( 'DB_NAME', 'wp_test' );\n/* That's all, stop editing! Happy publishing. */\nrequire_once ABSPATH . 'wp-settings.php';\n`;
+  writeFileSync(join(docRoot, 'wp-config.php'), wpCliSample, 'utf-8');
+  const fsInjected = ensureDirectFsMethod(docRoot);
+  assert(fsInjected.updated === true, 'ensureDirectFsMethod injects FS_METHOD into wp-cli generated wp-config.php');
+  assert(readFileSync(join(docRoot, 'wp-config.php'), 'utf-8').includes("define( 'FS_METHOD', 'direct' );"), 'wp-config.php contains FS_METHOD direct');
+
+  const pluginPermRes = await fixWordPressPluginPermissions(cleanDomain, 'u_whitescreente', siteRoot);
+  assert(pluginPermRes.success === true, 'fixWordPressPluginPermissions completes successfully');
+  assert(pluginPermRes.dirMode === '2775', 'wp-content directories configured with 2775 (setgid + group write)');
+  assert(pluginPermRes.fileMode === '664', 'wp-content files configured with 664 (group write)');
+  assert(existsSync(join(docRoot, 'wp-content', 'upgrade')), 'wp-content/upgrade directory created if missing');
+  assert(existsSync(join(docRoot, 'wp-content', 'plugins')), 'wp-content/plugins directory verified');
+  assert(existsSync(join(docRoot, 'wp-content', 'themes')), 'wp-content/themes directory verified');
 
   // Test Full WordPress wp-config.php Generator Method
   console.log('\n\x1b[33m[13b/15] Testing Full wp-config.php Generator & Auto-Upgrader...\x1b[0m');

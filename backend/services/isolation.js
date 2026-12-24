@@ -4,10 +4,11 @@
 // ─────────────────────────────────────────────────────────────
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { join, dirname } from 'path';
 import os from 'os';
 import { config } from '../config.js';
 import { shell, run, sanitizeDomain } from '../utils/shell.js';
+import { ensureDirectFsMethod } from '../utils/wp-config.js';
 
 const SLICES_DIR = process.platform === 'linux' ? '/etc/systemd/system' : join(config.dataDir, 'systemd-slices');
 
@@ -194,24 +195,28 @@ export async function enforceDirectorySecurity(domain, username, customSiteDir =
         // Files: 644
         await shell(`find "${docRoot}" -type f -exec chmod 644 {} \\; 2>/dev/null || true`);
 
+        // Ensure FS_METHOD = 'direct' in wp-config.php so WP never blocks plugin install/delete
+        ensureDirectFsMethod(docRoot);
+
         // wp-config.php security: chmod 600
         const wpConfigPath = join(docRoot, 'wp-config.php');
         if (existsSync(wpConfigPath)) {
           await shell(`chmod 600 "${wpConfigPath}" 2>/dev/null || true`);
         }
 
-        // Writable WordPress media & cache directories: 775
+        // Writable WordPress wp-content (plugins, themes, upgrade, uploads, cache, languages)
+        // Uses 2775 (setgid + group write) on dirs and 664 on files with user:www-data so both site user & OLS/PHP can install/delete plugins
         const wpContent = join(docRoot, 'wp-content');
         if (existsSync(wpContent)) {
-          await shell(`chmod 775 "${wpContent}" 2>/dev/null || true`);
-          const uploads = join(wpContent, 'uploads');
-          if (existsSync(uploads)) {
-            await shell(`chmod -R 775 "${uploads}" 2>/dev/null || true`);
+          for (const sub of ['plugins', 'themes', 'upgrade', 'uploads', 'cache', 'languages']) {
+            const subDir = join(wpContent, sub);
+            if (!existsSync(subDir)) {
+              try { mkdirSync(subDir, { recursive: true }); } catch {}
+            }
           }
-          const cache = join(wpContent, 'cache');
-          if (existsSync(cache)) {
-            await shell(`chmod -R 775 "${cache}" 2>/dev/null || true`);
-          }
+          await shell(`chown -R ${ownerUser}:www-data "${wpContent}" 2>/dev/null || true`);
+          await shell(`find "${wpContent}" -type d -exec chmod 2775 {} \\; 2>/dev/null || true`);
+          await shell(`find "${wpContent}" -type f -exec chmod 664 {} \\; 2>/dev/null || true`);
         }
       }
 
@@ -236,6 +241,94 @@ export async function enforceDirectorySecurity(domain, username, customSiteDir =
   }
 
   return { success: true, user: cleanUser, simulated: true };
+}
+
+/**
+ * Fix WordPress plugin/theme install & delete permissions:
+ * - Creates missing wp-content/{plugins,themes,upgrade,uploads,cache,languages}
+ * - Assigns ownership user:www-data on wp-content
+ * - Sets 2775 (setgid + group write) on wp-content directories and 664 on files
+ * - Ensures FS_METHOD = 'direct' in wp-config.php
+ */
+export async function fixWordPressPluginPermissions(domain, username, customSiteDir = null) {
+  let siteDir = customSiteDir;
+  if (!siteDir) {
+    try {
+      const sitesFile = join(config.dataDir, 'sites.json');
+      if (existsSync(sitesFile)) {
+        const sites = JSON.parse(readFileSync(sitesFile, 'utf-8'));
+        const s = sites.find((x) => x.domain?.toLowerCase() === domain?.toLowerCase());
+        if (s?.docRoot) {
+          siteDir = dirname(s.docRoot);
+        }
+      }
+    } catch {}
+  }
+  if (!siteDir) {
+    siteDir = join(config.webRoot, domain);
+  }
+
+  const docRoot = join(siteDir, 'public_html');
+  const cleanUser = username ? username.replace(/[^a-z0-9_-]/gi, '') : generateSystemUsername(domain);
+
+  if (!existsSync(docRoot)) {
+    return { success: process.platform !== 'linux', error: 'Document root does not exist', simulated: process.platform !== 'linux' };
+  }
+
+  const wpContent = join(docRoot, 'wp-content');
+  if (existsSync(wpContent)) {
+    for (const sub of ['plugins', 'themes', 'upgrade', 'uploads', 'cache', 'languages']) {
+      const subDir = join(wpContent, sub);
+      if (!existsSync(subDir)) {
+        try { mkdirSync(subDir, { recursive: true }); } catch {}
+      }
+    }
+  }
+
+  // Ensure FS_METHOD = 'direct' in wp-config.php
+  const fsResult = ensureDirectFsMethod(docRoot);
+
+  if (process.platform === 'linux') {
+    try {
+      await ensureSystemUser(cleanUser, domain);
+      const checkUser = await shell(`id -u "${cleanUser}" 2>/dev/null`);
+      const ownerUser = checkUser.code === 0 ? cleanUser : 'nobody';
+
+      if (ownerUser !== 'nobody') {
+        await shell(`usermod -a -G www-data,nogroup "${ownerUser}" 2>/dev/null || true`);
+      }
+      await shell('usermod -a -G www-data nobody 2>/dev/null || true');
+
+      if (existsSync(wpContent)) {
+        await shell(`chown -R ${ownerUser}:www-data "${wpContent}" 2>/dev/null || true`);
+        await shell(`find "${wpContent}" -type d -exec chmod 2775 {} \\; 2>/dev/null || true`);
+        await shell(`find "${wpContent}" -type f -exec chmod 664 {} \\; 2>/dev/null || true`);
+      }
+
+      await shell('systemctl restart lsws 2>/dev/null || systemctl restart openlitespeed 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+
+      return {
+        success: true,
+        user: ownerUser,
+        group: 'www-data',
+        dirMode: '2775',
+        fileMode: '664',
+        fsMethodUpdated: Boolean(fsResult.updated),
+      };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  return {
+    success: true,
+    user: cleanUser,
+    group: 'www-data',
+    dirMode: '2775',
+    fileMode: '664',
+    fsMethodUpdated: Boolean(fsResult.updated),
+    simulated: true,
+  };
 }
 
 /**
