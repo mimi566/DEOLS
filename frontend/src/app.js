@@ -1008,6 +1008,19 @@ async function repairSiteCore(domain) {
   }
 }
 
+async function fixSiteRedis(domain, mode = 'disable') {
+  toast(mode === 'disable' ? `Disabling broken Redis object-cache.php for ${domain}...` : `Starting local Redis & configuring WP_REDIS_CONFIG for ${domain}...`, 'info', 6000);
+  const res = await api(`/sites/${encodeURIComponent(domain)}/fix-redis`, {
+    method: 'POST',
+    body: { mode },
+  });
+  if (res?.success) {
+    toast(res.message || 'Redis issue fixed!', 'success', 7000);
+  } else {
+    toast(res?.error || res?.details || 'Failed to fix Redis connection', 'error', 6000);
+  }
+}
+
 async function deleteSite(domain) {
   if (!confirm(`Delete site ${domain}? This cannot be undone.`)) return;
   const result = await api(`/sites/${domain}?removeFiles=true&removeDatabase=true`, { method: 'DELETE' });
@@ -1221,6 +1234,12 @@ async function renderSiteManage(container, domain) {
             </button>
             <button class="btn btn-secondary btn-sm" onclick="regenerateWpConfig('${escapeHTML(domain)}')">
               ⚙️ Full wp-config.php
+            </button>
+            <button class="btn btn-secondary btn-sm" onclick="fixSiteRedis('${escapeHTML(domain)}', 'disable')">
+              🔴 Disable Broken Redis Drop-in
+            </button>
+            <button class="btn btn-secondary btn-sm" onclick="fixSiteRedis('${escapeHTML(domain)}', 'repair')">
+              ⚡ Fix & Connect Local Redis
             </button>
           </div>
         </div>

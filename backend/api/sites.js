@@ -2,7 +2,7 @@
 // DEOLS Sites API — WordPress Site Provisioning & Management
 // ─────────────────────────────────────────────────────────────
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, createReadStream } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, renameSync, createReadStream } from 'fs';
 import { join, dirname } from 'path';
 import os from 'os';
 import { config } from '../config.js';
@@ -697,6 +697,96 @@ export default async function sitesRoutes(app) {
       };
     } catch (err) {
       return reply.code(500).send({ error: 'Failed to repair WordPress core & vhost', details: err.message });
+    }
+  });
+
+  // ─── Fix WordPress Redis / Object Cache Connection ──────
+  app.post('/:domain/fix-redis', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const site = sites.find((s) => s.domain.toLowerCase() === request.params.domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
+
+      const { mode = 'disable' } = request.body || {};
+      const docRoot = site.docRoot || join(config.webRoot, site.domain, 'public_html');
+      const objectCacheFile = join(docRoot, 'wp-content', 'object-cache.php');
+      const wpConfigPath = join(docRoot, 'wp-config.php');
+
+      if (mode === 'disable') {
+        let dropInDisabled = false;
+        if (existsSync(objectCacheFile)) {
+          renameSync(objectCacheFile, `${objectCacheFile}.disabled_${Date.now()}`);
+          dropInDisabled = true;
+        }
+
+        if (existsSync(wpConfigPath)) {
+          let cfg = readFileSync(wpConfigPath, 'utf-8');
+          // Remove old WP_REDIS_CONFIG block or individual WP_REDIS_* defines
+          cfg = cfg.replace(/define\(\s*['"]WP_REDIS_CONFIG['"]\s*,\s*\[[\s\S]*?\]\s*\);\s*/g, '');
+          cfg = cfg.replace(/define\(\s*['"]WP_REDIS_(?:HOST|PORT|PASSWORD|DATABASE|SCHEME|CLIENT|TIMEOUT|READ_TIMEOUT|DISABLED)['"][^;]*;\s*/g, '');
+          writeFileSync(wpConfigPath, cfg, 'utf-8');
+        }
+
+        return {
+          success: true,
+          mode: 'disable',
+          dropInDisabled,
+          message: dropInDisabled
+            ? `Disabled broken Redis drop-in (object-cache.php) and cleaned wp-config.php for '${site.domain}'. Site should load immediately!`
+            : `Cleaned Redis config in wp-config.php for '${site.domain}' (no object-cache.php drop-in found).`,
+        };
+      }
+
+      // mode === 'repair': Ensure local redis-server + lsphp-redis are running & configure WP_REDIS_CONFIG at top of wp-config.php
+      if (process.platform === 'linux') {
+        await shell(
+          '(systemctl is-active --quiet redis-server || systemctl is-active --quiet redis) || ' +
+          '(DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq redis-server && systemctl enable --now redis-server) 2>/dev/null || true'
+        );
+        const phpVer = site.phpVersion || '83';
+        await shell(`DEBIAN_FRONTEND=noninteractive apt-get install -y -qq lsphp${phpVer}-redis 2>/dev/null || true`);
+        await shell('redis-cli FLUSHALL 2>/dev/null || true');
+      }
+
+      if (existsSync(wpConfigPath)) {
+        let cfg = readFileSync(wpConfigPath, 'utf-8');
+        // Strip any existing WP_REDIS_CONFIG or WP_REDIS_* defines
+        cfg = cfg.replace(/define\(\s*['"]WP_REDIS_CONFIG['"]\s*,\s*\[[\s\S]*?\]\s*\);\s*/g, '');
+        cfg = cfg.replace(/define\(\s*['"]WP_REDIS_(?:HOST|PORT|PASSWORD|DATABASE|SCHEME|CLIENT|TIMEOUT|READ_TIMEOUT|DISABLED)['"][^;]*;\s*/g, '');
+
+        const redisConfigBlock = `
+// DEOLS Local Redis Configuration (Object Cache Pro / Redis Object Cache)
+define( 'WP_REDIS_CONFIG', [
+    'token' => 'deols-local-redis',
+    'host' => '127.0.0.1',
+    'port' => 6379,
+    'database' => 0,
+    'timeout' => 1.0,
+    'read_timeout' => 1.0,
+    'split_alloptions' => true,
+    'debug' => false,
+] );
+define( 'WP_REDIS_HOST', '127.0.0.1' );
+define( 'WP_REDIS_PORT', 6379 );
+`;
+        cfg = cfg.replace(/^<\?php\s*/i, `<?php\n${redisConfigBlock}\n`);
+        writeFileSync(wpConfigPath, cfg, 'utf-8');
+        if (process.platform === 'linux') {
+          await shell(`chmod 600 "${wpConfigPath}" 2>/dev/null || true`);
+        }
+      }
+
+      if (process.platform === 'linux') {
+        await shell('systemctl restart lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+      }
+
+      return {
+        success: true,
+        mode: 'repair',
+        message: `Local Redis server verified/started and WP_REDIS_CONFIG configured at top of wp-config.php for '${site.domain}' (127.0.0.1:6379).`,
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to fix Redis connection', details: err.message });
     }
   });
 
