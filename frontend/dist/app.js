@@ -3147,9 +3147,32 @@ function renderSSLErrorFallback(domain, errData) {
   const resolvedIps = errData?.resolvedIps?.length ? errData.resolvedIps.join(', ') : 'Not resolved / None';
   const dnsCheckerUrl = errData?.dnsCheckerUrl || `https://dnschecker.org/#A/${encodeURIComponent(domain)}`;
   const isDnsMismatch = errData?.dnsMismatch === true;
+  const isCertbotCrash = errData?.isCertbotCrash === true || /AttributeError|Traceback|ImportError|ModuleNotFoundError/i.test(errData?.details || '');
 
   alertEl.style.display = 'block';
-  if (isDnsMismatch) {
+  if (isCertbotCrash) {
+    alertEl.innerHTML = `
+      <div style="background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 8px; padding: 14px; margin-top: 14px; font-size: 13px;">
+        <div style="color: #f87171; font-weight: 700; margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
+          <svg viewBox="0 0 20 20" fill="currentColor" style="width: 16px; height: 16px; flex-shrink:0;"><path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z"/></svg>
+          <span>SSL Issuance Failed: Certbot Python Runtime Error</span>
+        </div>
+        <p style="color: var(--text-secondary, #94a3b8); margin-bottom: 10px; line-height: 1.4;">
+          Certbot encountered a Python dependency or corrupted state error (e.g. <code>AttributeError: can't set attribute</code>) rather than a port 80 firewall block.
+        </p>
+        ${errData?.details ? `
+          <div style="background: rgba(0,0,0,0.35); border-radius: 6px; padding: 8px 12px; margin-bottom: 12px; font-family: var(--font-mono, monospace); font-size: 11px; max-height: 120px; overflow-y: auto; color: #fca5a5;">
+            ${escapeHTML(errData.details)}
+          </div>
+        ` : ''}
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+          <button class="btn btn-sm btn-primary" onclick="clearAndReinstallSSL('${escapeHTML(domain)}')">
+            🧹 Clear Old SSL & Reinstall Fresh
+          </button>
+        </div>
+      </div>
+    `;
+  } else if (isDnsMismatch) {
     alertEl.innerHTML = `
       <div style="background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 8px; padding: 14px; margin-top: 14px; font-size: 13px;">
         <div style="color: #f87171; font-weight: 700; margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
@@ -3189,11 +3212,28 @@ function renderSSLErrorFallback(domain, errData) {
             ${escapeHTML(errData.details)}
           </div>
         ` : ''}
-        <p style="font-size: 11px; color: var(--text-muted, #64748b); margin-top: 6px; margin-bottom: 0;">
+        <p style="font-size: 11px; color: var(--text-muted, #64748b); margin-top: 6px; margin-bottom: 10px;">
           💡 <strong>Fix:</strong> Ensure port 80 and 443 are open in your VPS firewall / security group and not blocked by external rules.
         </p>
+        <button class="btn btn-sm btn-secondary" onclick="clearAndReinstallSSL('${escapeHTML(domain)}')">
+          🧹 Clear Old SSL & Reinstall Fresh
+        </button>
       </div>
     `;
+  }
+}
+
+async function clearAndReinstallSSL(domain) {
+  toast(`Clearing all old SSL data for ${domain} and reinstalling fresh…`, 'info', 8000);
+  await api('/ssl/reset', { method: 'POST', body: { domain } });
+  const res = await api('/ssl/request', { method: 'POST', body: { domain, overwrite: true } });
+  if (res?.success) {
+    toast(res.message || `Fresh SSL certificate installed for ${domain}!`, 'success', 6000);
+    closeModal();
+    navigateTo('ssl');
+  } else {
+    renderSSLErrorFallback(domain, res);
+    toast(res?.error || 'Failed to reinstall SSL', 'error', 6000);
   }
 }
 

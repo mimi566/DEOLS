@@ -7,7 +7,7 @@ import { join } from 'path';
 import { promises as dnsPromises } from 'dns';
 import { config } from '../config.js';
 import { shell, run } from '../utils/shell.js';
-import { updateVirtualHostSSL } from '../utils/ols-config.js';
+import { updateVirtualHostSSL, removeVirtualHostSSL } from '../utils/ols-config.js';
 
 const SITES_FILE = join(config.dataDir, 'sites.json');
 
@@ -133,8 +133,37 @@ export default async function sslRoutes(app) {
     return await checkDomainDNS(cleanDomain);
   });
 
+  const CERTBOT_VENV_BIN = '/opt/deols/certbot-venv/bin/certbot';
+
+  function getCertbotBin() {
+    if (existsSync(CERTBOT_VENV_BIN)) return CERTBOT_VENV_BIN;
+    return config.bin.certbot;
+  }
+
+  function isCertbotPythonCrash(output = '') {
+    return /AttributeError:\s*can't set attribute|AttributeError:|ImportError:|ModuleNotFoundError:|pkg_resources|Traceback \(most recent call last\)/i.test(output);
+  }
+
+  async function repairCertbotEnvironment() {
+    if (process.platform !== 'linux') return false;
+    try {
+      // Build an isolated Python venv for Certbot so Debian apt python3-acme/cryptography conflicts never happen
+      const res = await shell(
+        'DEBIAN_FRONTEND=noninteractive apt-get update -qq && ' +
+        'apt-get install -y -qq python3-venv python3-pip && ' +
+        'python3 -m venv /opt/deols/certbot-venv && ' +
+        '/opt/deols/certbot-venv/bin/pip install --upgrade pip && ' +
+        '/opt/deols/certbot-venv/bin/pip install --upgrade certbot certbot-dns-cloudflare',
+        { timeout: 180_000 }
+      );
+      return res.code === 0 && existsSync(CERTBOT_VENV_BIN);
+    } catch {
+      return false;
+    }
+  }
+
   // ─── Prepare and Overwrite Stale/Broken SSL Files ──────────────────
-  async function prepareCertbotForFreshOverwrite(domain, forceOverwrite = false) {
+  async function prepareCertbotForFreshOverwrite(domain, forceOverwrite = true) {
     // 1. Remove any stale certbot locks left by previous aborted runs
     try {
       await shell('rm -f /var/lock/certbot.lock /var/lib/letsencrypt/lock /etc/letsencrypt/lock /tmp/certbot* 2>/dev/null || true');
@@ -143,6 +172,7 @@ export default async function sslRoutes(app) {
     // 2. Remove duplicate lineages created by previous failed runs (e.g. domain-0001, domain-0002)
     try {
       await shell(`rm -rf /etc/letsencrypt/live/${domain}-00* /etc/letsencrypt/archive/${domain}-00* /etc/letsencrypt/renewal/${domain}-00*.conf 2>/dev/null || true`);
+      await shell(`rm -rf /etc/letsencrypt/live/www.${domain}* /etc/letsencrypt/archive/www.${domain}* /etc/letsencrypt/renewal/www.${domain}*.conf 2>/dev/null || true`);
     } catch {}
 
     // 3. Inspect if existing cert files are missing, zero-bytes, or corrupted from a prior failed attempt
@@ -170,14 +200,40 @@ export default async function sslRoutes(app) {
 
     if (shouldClean) {
       try {
-        await shell(`rm -rf /etc/letsencrypt/live/${domain} /etc/letsencrypt/archive/${domain} /etc/letsencrypt/renewal/${domain}.conf 2>/dev/null || true`);
+        await shell(`rm -rf /etc/letsencrypt/live/${domain}* /etc/letsencrypt/archive/${domain}* /etc/letsencrypt/renewal/${domain}*.conf 2>/dev/null || true`);
+      } catch {}
+
+      // Also strip stale vhssl block from OLS vhconf.conf so port 80/443 doesn't serve broken cert paths
+      try {
+        removeVirtualHostSSL(domain);
+      } catch {}
+
+      // Reset site SSL status until fresh cert is installed
+      try {
+        const sites = loadSites();
+        const idx = sites.findIndex((s) => s.domain.toLowerCase() === domain.toLowerCase());
+        if (idx !== -1 && sites[idx].ssl) {
+          sites[idx].ssl = false;
+          sites[idx].sslExpiry = null;
+          saveSites(sites);
+        }
       } catch {}
     }
   }
 
+  // ─── Clear Old SSL Data Endpoint ────────────────────────
+  app.post('/reset', async (request, reply) => {
+    const { domain } = request.body || {};
+    if (!domain) return reply.code(400).send({ error: 'Domain required' });
+    const cleanDomain = domain.replace(/^\*\./, '').toLowerCase().trim();
+    await prepareCertbotForFreshOverwrite(cleanDomain, true);
+    await shell('systemctl reload lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+    return { success: true, message: `All old SSL certificates, renewal configs, and vhost SSL blocks cleared for ${cleanDomain}.` };
+  });
+
   // ─── Standard SSL (HTTP-01) Handler ─────────────────────
   const handleStandardSSLIssue = async (request, reply) => {
-    const { domain, email, includeWww = true, overwrite = false } = request.body || {};
+    const { domain, email, includeWww = true, overwrite = true } = request.body || {};
     if (!domain) return reply.code(400).send({ error: 'Domain required' });
 
     const cleanDomain = domain.replace(/^\*\./, '').toLowerCase().trim();
@@ -205,41 +261,54 @@ export default async function sslRoutes(app) {
       domains.push('-d', `www.${cleanDomain}`);
     }
 
-    let certResult;
+    const runStandaloneCertbot = async (certbotBin) => {
+      let res;
+      try {
+        await shell('systemctl stop lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl stop 2>/dev/null || true');
+        await shell('systemctl stop apache2 2>/dev/null || systemctl stop nginx 2>/dev/null || true');
+      } catch {}
+
+      try {
+        res = await run(certbotBin, [
+          'certonly',
+          '--standalone',
+          '--preferred-challenges', 'http',
+          '--cert-name', cleanDomain,
+          '--force-renewal',
+          '--expand',
+          ...domains,
+          '--email', email || `admin@${cleanDomain}`,
+          '--agree-tos',
+          '--non-interactive',
+        ], { timeout: 120_000 });
+      } catch (err) {
+        res = { code: 1, stderr: err.message };
+      } finally {
+        try {
+          await shell('systemctl start lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl start 2>/dev/null || true');
+        } catch {}
+      }
+      return res;
+    };
 
     // Clean up stale locks and previous failed cert files to guarantee fresh overwrite
     await prepareCertbotForFreshOverwrite(cleanDomain, overwrite);
 
-    // 2. Stop OpenLiteSpeed (and any rogue apache2/nginx) to free up ports 80/443 for Certbot Standalone verification
-    try {
-      await shell('systemctl stop lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl stop 2>/dev/null || true');
-      await shell('systemctl stop apache2 2>/dev/null || systemctl stop nginx 2>/dev/null || true');
-    } catch {}
+    // 2. Run Certbot Standalone
+    let certbotBin = getCertbotBin();
+    let certResult = await runStandaloneCertbot(certbotBin);
 
-    try {
-      // 3. Generate certificate via certbot standalone mode (with --cert-name, --force-renewal, --expand to overwrite on retry)
-      certResult = await run(config.bin.certbot, [
-        'certonly',
-        '--standalone',
-        '--preferred-challenges', 'http',
-        '--cert-name', cleanDomain,
-        '--force-renewal',
-        '--expand',
-        ...domains,
-        '--email', email || `admin@${cleanDomain}`,
-        '--agree-tos',
-        '--non-interactive',
-      ], { timeout: 120_000 });
-    } catch (err) {
-      certResult = { code: 1, stderr: err.message };
-    } finally {
-      // 4. Always restart OpenLiteSpeed
-      try {
-        await shell('systemctl start lsws 2>/dev/null || /usr/local/lsws/bin/lswsctrl start 2>/dev/null || true');
-      } catch {}
+    // 3. Auto-heal if Debian apt Certbot crashed (e.g. AttributeError: can't set attribute)
+    if (certResult.code !== 0 && isCertbotPythonCrash(`${certResult.stderr || ''}\n${certResult.stdout || ''}`)) {
+      const repaired = await repairCertbotEnvironment();
+      if (repaired) {
+        certbotBin = getCertbotBin();
+        await prepareCertbotForFreshOverwrite(cleanDomain, true);
+        certResult = await runStandaloneCertbot(certbotBin);
+      }
     }
 
-    // 5. Fallback: if standalone failed (e.g. port blocked or container restriction), attempt webroot
+    // 4. Fallback: if standalone failed (e.g. port blocked or container restriction), attempt webroot
     if (certResult.code !== 0 && targetRoot && existsSync(targetRoot)) {
       try {
         const acmeDir = join(targetRoot, '.well-known', 'acme-challenge');
@@ -248,7 +317,7 @@ export default async function sslRoutes(app) {
           await shell(`chmod -R 755 ${join(targetRoot, '.well-known')} 2>/dev/null || true`);
         } catch {}
 
-        const webrootResult = await run(config.bin.certbot, [
+        const webrootResult = await run(certbotBin, [
           'certonly',
           '--webroot',
           '-w', targetRoot,
@@ -268,16 +337,21 @@ export default async function sslRoutes(app) {
 
     if (certResult.code !== 0) {
       const freshDns = await checkDomainDNS(cleanDomain);
+      const rawDetails = certResult.stderr || certResult.stdout || 'Certbot standalone verification failed';
+      const certbotCrash = isCertbotPythonCrash(rawDetails);
       return reply.code(400).send({
-        error: 'SSL certificate verification failed.',
-        details: certResult.stderr || certResult.stdout || 'Certbot standalone verification failed',
+        error: certbotCrash ? 'Certbot runtime error occurred.' : 'SSL certificate verification failed.',
+        details: rawDetails,
+        isCertbotCrash: certbotCrash,
         dnsMismatch: !freshDns.matches,
         serverIp: freshDns.serverIp,
         resolvedIps: freshDns.resolvedIps,
         dnsCheckerUrl: freshDns.dnsCheckerUrl,
-        suggestion: !freshDns.matches
-          ? `Your domain "${cleanDomain}" does not appear to point to this server IP (${freshDns.serverIp || 'unknown'}). It currently resolves to [${freshDns.resolvedIps.join(', ') || 'nowhere'}]. Please check your DNS on https://dnschecker.org/#A/${cleanDomain}`
-          : `Domain resolves to server IP (${freshDns.serverIp}), but Let's Encrypt challenge verification failed. Ensure port 80 is not blocked by external cloud provider firewalls.`,
+        suggestion: certbotCrash
+          ? 'Certbot encountered a Python dependency error (AttributeError). Try clicking "Clear Old SSL & Reinstall" or check python3-certbot / /opt/deols/certbot-venv.'
+          : (!freshDns.matches
+            ? `Your domain "${cleanDomain}" does not appear to point to this server IP (${freshDns.serverIp || 'unknown'}). It currently resolves to [${freshDns.resolvedIps.join(', ') || 'nowhere'}]. Please check your DNS on https://dnschecker.org/#A/${cleanDomain}`
+            : `Domain resolves to server IP (${freshDns.serverIp}), but Let's Encrypt challenge verification failed. Ensure port 80 is not blocked by external cloud provider firewalls.`),
       });
     }
 
@@ -365,18 +439,31 @@ export default async function sslRoutes(app) {
         '--deploy-hook', `${config.bin.lswsctrl} restart`,
       ];
 
-      const result = await run(config.bin.certbot, args, { timeout: 240_000 });
+      let result = await run(getCertbotBin(), args, { timeout: 240_000 });
+
+      if (result.code !== 0 && isCertbotPythonCrash(`${result.stderr || ''}\n${result.stdout || ''}`)) {
+        const repaired = await repairCertbotEnvironment();
+        if (repaired) {
+          await prepareCertbotForFreshOverwrite(baseDomain, true);
+          result = await run(getCertbotBin(), args, { timeout: 240_000 });
+        }
+      }
 
       if (result.code !== 0) {
         const dnsInfo = await checkDomainDNS(baseDomain);
+        const rawDetails = result.stderr || result.stdout;
+        const certbotCrash = isCertbotPythonCrash(rawDetails);
         return reply.code(400).send({
-          error: 'Certbot Wildcard SSL issuance failed.',
-          details: result.stderr || result.stdout,
+          error: certbotCrash ? 'Certbot runtime error occurred.' : 'Certbot Wildcard SSL issuance failed.',
+          details: rawDetails,
+          isCertbotCrash: certbotCrash,
           dnsMismatch: !dnsInfo.matches,
           serverIp: dnsInfo.serverIp,
           resolvedIps: dnsInfo.resolvedIps,
           dnsCheckerUrl: dnsInfo.dnsCheckerUrl,
-          suggestion: `Please check your DNS records and worldwide propagation on https://dnschecker.org/#A/${baseDomain}`,
+          suggestion: certbotCrash
+            ? 'Certbot encountered a Python dependency error (AttributeError).'
+            : `Please check your DNS records and worldwide propagation on https://dnschecker.org/#A/${baseDomain}`,
         });
       }
 

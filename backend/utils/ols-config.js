@@ -320,6 +320,21 @@ vhssl {
 }
 
 /**
+ * Remove vhssl block from a virtual host's vhconf.conf (used when clearing old/broken SSL)
+ */
+export function removeVirtualHostSSL(domain) {
+  const vhconfPath = join(config.vhostsDir, domain, 'vhconf.conf');
+  if (!existsSync(vhconfPath)) return false;
+  const content = readFileSync(vhconfPath, 'utf-8');
+  const updated = content.replace(/\n?vhssl\s*\{[^}]*\}\n?/gs, '\n');
+  if (updated !== content) {
+    writeFileSync(vhconfPath, updated, 'utf-8');
+    return true;
+  }
+  return false;
+}
+
+/**
  * Generate CyberPanel-compatible vhconf.conf for OpenLiteSpeed WebAdmin
  * with Multi-Tenant User Isolation (extUser, extGroup, and cgroups v2)
  */
