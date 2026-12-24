@@ -30,6 +30,7 @@ import {
   generateFullWpConfig,
   ensureFullWpConfigFile,
   ensureDirectFsMethod,
+  parseWpConfig,
 } from '../utils/wp-config.js';
 import {
   injectStaticAssetHtaccess,
@@ -787,6 +788,161 @@ define( 'WP_REDIS_PORT', 6379 );
       };
     } catch (err) {
       return reply.code(500).send({ error: 'Failed to fix Redis connection', details: err.message });
+    }
+  });
+
+  // ─── Reset Full WordPress Site (Keep Admin Login & Default WP) ───
+  app.post('/:domain/reset-wp', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const idx = sites.findIndex((s) => s.domain.toLowerCase() === request.params.domain.toLowerCase());
+      if (idx === -1) return reply.code(404).send({ error: 'Site not found' });
+
+      const site = sites[idx];
+      const cleanDomain = site.domain;
+      const docRoot = site.docRoot || join(config.webRoot, cleanDomain, 'public_html');
+      const wpConfigPath = join(docRoot, 'wp-config.php');
+
+      // 1. Preserve DB credentials from existing wp-config.php or site record
+      const { generatePassword } = await import('../utils/shell.js');
+      let dbName = site.dbName || ('wp_' + cleanDomain.replace(/[^a-z0-9]/g, '_').substring(0, 35));
+      let dbUser = site.dbUser || ('u_' + cleanDomain.replace(/[^a-z0-9]/g, '_').substring(0, 14));
+      let dbPass = generatePassword(20, true);
+      let dbHost = 'localhost';
+
+      if (existsSync(wpConfigPath)) {
+        try {
+          const parsed = parseWpConfig(readFileSync(wpConfigPath, 'utf-8'));
+          if (parsed.dbName) dbName = parsed.dbName;
+          if (parsed.dbUser) dbUser = parsed.dbUser;
+          if (parsed.dbPass) dbPass = parsed.dbPass;
+          if (parsed.dbHost) dbHost = parsed.dbHost;
+        } catch {}
+      }
+
+      // 2. Preserve existing Admin Login info (from sites.json or live WP database)
+      let adminUser = site.adminUser;
+      let adminEmail = site.adminEmail;
+      let adminPassword = site.adminPassword;
+
+      if ((!adminUser || !adminEmail) && existsSync(join(docRoot, 'wp-load.php'))) {
+        try {
+          const uRes = await runWpCli(docRoot, site.phpVersion || '83', [
+            'user', 'list',
+            '--role=administrator',
+            '--format=json',
+            '--fields=user_login,user_email',
+            `--path=${docRoot}`,
+            '--allow-root',
+          ]);
+          if (uRes.code === 0 && uRes.stdout) {
+            const admins = JSON.parse(uRes.stdout);
+            if (Array.isArray(admins) && admins.length > 0) {
+              if (!adminUser) adminUser = admins[0].user_login;
+              if (!adminEmail) adminEmail = admins[0].user_email;
+            }
+          }
+        } catch {}
+      }
+
+      adminUser = (adminUser && adminUser.trim()) ? adminUser.trim() : 'admin';
+      adminEmail = (adminEmail && adminEmail.trim()) ? adminEmail.trim() : `admin@${cleanDomain}`;
+      adminPassword = (adminPassword && adminPassword.trim()) ? adminPassword.trim() : generatePassword(16, true);
+
+      // 3. Wipe public_html & restore fresh default WordPress core files
+      if (process.platform === 'linux') {
+        await shell(`rm -rf "${docRoot}"/* "${docRoot}"/.[!.]* "${docRoot}"/..?* 2>/dev/null || true`);
+        mkdirSync(docRoot, { recursive: true });
+
+        const wpDl = await runWpCli(docRoot, site.phpVersion || '83', [
+          'core', 'download',
+          `--path=${docRoot}`,
+          '--locale=en_US',
+          '--allow-root',
+        ]);
+
+        if (wpDl.code !== 0 || !existsSync(join(docRoot, 'wp-load.php'))) {
+          const tmpTar = `/tmp/wp_reset_${cleanDomain.replace(/[^a-z0-9]/g, '_')}.tar.gz`;
+          await shell(`curl -fsSL -L https://wordpress.org/latest.tar.gz -o "${tmpTar}" && tar -xzf "${tmpTar}" --strip-components=1 -C "${docRoot}" && rm -f "${tmpTar}"`);
+        }
+
+        if (!existsSync(join(docRoot, 'wp-load.php')) || !existsSync(join(docRoot, 'wp-admin', 'index.php'))) {
+          return reply.code(500).send({ error: 'Failed to download fresh WordPress core files during reset' });
+        }
+
+        // 4. Reset MariaDB database cleanly (drop & recreate) and ensure DB user privileges
+        await shell(
+          `mysql -u root -e "DROP DATABASE IF EXISTS \\\`${dbName}\\\`; ` +
+          `CREATE DATABASE \\\`${dbName}\\\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; ` +
+          `CREATE USER IF NOT EXISTS '${dbUser}'@'localhost' IDENTIFIED BY '${dbPass}'; ` +
+          `ALTER USER '${dbUser}'@'localhost' IDENTIFIED BY '${dbPass}'; ` +
+          `GRANT ALL PRIVILEGES ON \\\`${dbName}\\\`.* TO '${dbUser}'@'localhost'; ` +
+          `FLUSH PRIVILEGES;" 2>/dev/null || mariadb -u root -e "DROP DATABASE IF EXISTS \\\`${dbName}\\\`; CREATE DATABASE \\\`${dbName}\\\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS '${dbUser}'@'localhost' IDENTIFIED BY '${dbPass}'; ALTER USER '${dbUser}'@'localhost' IDENTIFIED BY '${dbPass}'; GRANT ALL PRIVILEGES ON \\\`${dbName}\\\`.* TO '${dbUser}'@'localhost'; FLUSH PRIVILEGES;"`
+        );
+      } else {
+        mkdirSync(docRoot, { recursive: true });
+      }
+
+      // 5. Write clean, full standard wp-config.php with preserved DB credentials
+      const fullWpConfig = generateFullWpConfig({
+        dbName,
+        dbUser,
+        dbPass,
+        dbHost,
+        tablePrefix: 'wp_',
+        enableCache: Boolean(site.lsCache),
+      });
+      writeFileSync(wpConfigPath, fullWpConfig, 'utf-8');
+      ensureDirectFsMethod(docRoot);
+
+      // 6. Run fresh WordPress core install keeping the preserved Admin Login
+      const siteUrl = `${site.ssl ? 'https' : 'http'}://${cleanDomain}`;
+      if (process.platform === 'linux') {
+        const installRes = await runWpCli(docRoot, site.phpVersion || '83', [
+          'core', 'install',
+          `--path=${docRoot}`,
+          `--url=${siteUrl}`,
+          `--title=${cleanDomain}`,
+          `--admin_user=${adminUser}`,
+          `--admin_email=${adminEmail}`,
+          `--admin_password=${adminPassword}`,
+          '--skip-email',
+          '--allow-root',
+        ]);
+
+        if (installRes.code !== 0) {
+          return reply.code(500).send({
+            error: 'WordPress core files reset, but database installation failed',
+            details: installRes.stderr || installRes.stdout,
+          });
+        }
+      }
+
+      // 7. Re-apply standard WordPress .htaccess & permissions
+      injectStaticAssetHtaccess(docRoot);
+      const correctUser = await detectSystemUser(cleanDomain, site);
+      await enforceDirectorySecurity(cleanDomain, correctUser);
+
+      // 8. Update site record
+      sites[idx].dbName = dbName;
+      sites[idx].dbUser = dbUser;
+      sites[idx].adminUser = adminUser;
+      sites[idx].adminEmail = adminEmail;
+      sites[idx].adminPassword = adminPassword;
+      saveSites(sites);
+
+      return {
+        success: true,
+        message: `WordPress site '${cleanDomain}' reset to clean default WordPress while keeping admin login '${adminUser}'!`,
+        credentials: {
+          wpAdmin: adminUser,
+          wpPassword: adminPassword,
+          adminEmail,
+          loginUrl: `${siteUrl}/wp-admin/`,
+        },
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to reset WordPress site', details: err.message });
     }
   });
 

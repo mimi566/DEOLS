@@ -1021,6 +1021,33 @@ async function fixSiteRedis(domain, mode = 'disable') {
   }
 }
 
+async function resetWordPressSite(domain) {
+  if (!confirm(`⚠️ RESET WORDPRESS SITE: ${domain}?\n\nThis will delete ALL existing posts, pages, plugins, themes, and uploads and reinstall a fresh default WordPress.\n\nYour Admin login credentials, domain, SSL, and vhost will be KEPT.\n\nThis cannot be undone!`)) {
+    return;
+  }
+  toast(`Resetting ${domain} to fresh default WordPress (keeping admin login)…`, 'info', 10000);
+  const res = await api(`/sites/${encodeURIComponent(domain)}/reset-wp`, { method: 'POST' });
+  if (res?.success) {
+    toast(res.message || 'WordPress site reset to default!', 'success', 6000);
+    if (res.credentials) {
+      const c = res.credentials;
+      showModal('WordPress Reset Complete', `
+        <p class="mb-4 text-sm"><strong>${escapeHTML(domain)}</strong> has been reset to a clean default WordPress installation with your admin login preserved.</p>
+        <div style="background:rgba(0,0,0,0.25);padding:12px;border-radius:8px;font-size:0.9rem;">
+          <table style="width:100%;border-collapse:collapse;">
+            <tr><td style="padding:6px 0;font-weight:600;">Login URL:</td><td><a href="${escapeHTML(c.loginUrl)}" target="_blank" style="color:var(--accent);">${escapeHTML(c.loginUrl)}</a></td></tr>
+            <tr><td style="padding:6px 0;font-weight:600;">Admin User:</td><td><code>${escapeHTML(c.wpAdmin)}</code></td></tr>
+            <tr><td style="padding:6px 0;font-weight:600;">Admin Password:</td><td><code>${escapeHTML(c.wpPassword)}</code></td></tr>
+            <tr><td style="padding:6px 0;font-weight:600;">Admin Email:</td><td><code>${escapeHTML(c.adminEmail)}</code></td></tr>
+          </table>
+        </div>
+      `, `<button class="btn btn-primary" onclick="closeModal()">Done</button>`);
+    }
+  } else {
+    toast(res?.error || res?.details || 'Failed to reset WordPress site', 'error', 7000);
+  }
+}
+
 async function deleteSite(domain) {
   if (!confirm(`Delete site ${domain}? This cannot be undone.`)) return;
   const result = await api(`/sites/${domain}?removeFiles=true&removeDatabase=true`, { method: 'DELETE' });
@@ -1240,6 +1267,9 @@ async function renderSiteManage(container, domain) {
             </button>
             <button class="btn btn-secondary btn-sm" onclick="fixSiteRedis('${escapeHTML(domain)}', 'repair')">
               ⚡ Fix & Connect Local Redis
+            </button>
+            <button class="btn btn-danger btn-sm" onclick="resetWordPressSite('${escapeHTML(domain)}')">
+              🔄 Reset WP Site (Keep Admin)
             </button>
           </div>
         </div>
