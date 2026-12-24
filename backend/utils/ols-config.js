@@ -232,26 +232,27 @@ export function addVirtualHostToOls(domain, enableWildcard = false) {
   const mappedDomains = `${domain}, www.${domain}${enableWildcard ? ', *.' + domain : ''}`;
   const mapLine = `  map                     ${domain} ${mappedDomains}`;
 
-  // Helper to update listener block mappings
+  // Helper to update listener block mappings (places domain mapping before any catch-all 'map Example *')
   const updateListener = (listenerName, defaultPort) => {
     const listenerRegex = new RegExp(`(listener\\s+${listenerName}\\s*\\{[^}]*?)(\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*)?([^}]*\\})`, 's');
 
+    const insertMap = (before, after) => {
+      const cleanBefore = before.replace(new RegExp(`\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*`, 'g'), '');
+      const cleanAfter = after.replace(new RegExp(`\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*`, 'g'), '');
+      const combined = cleanBefore + cleanAfter;
+      if (/^\s*map\s+Example\s+\*/m.test(combined)) {
+        return combined.replace(/^(\s*map\s+Example\s+\*)/m, `${mapLine}\n$1`);
+      }
+      return `${cleanBefore}\n${mapLine}${cleanAfter}`;
+    };
+
     if (listenerRegex.test(content)) {
-      content = content.replace(listenerRegex, (match, before, oldMap, after) => {
-        // Strip out any existing mapping line for this domain in 'before' and 'after'
-        const cleanBefore = before.replace(new RegExp(`\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*`, 'g'), '');
-        const cleanAfter = after.replace(new RegExp(`\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*`, 'g'), '');
-        return `${cleanBefore}\n${mapLine}${cleanAfter}`;
-      });
+      content = content.replace(listenerRegex, (match, before, oldMap, after) => insertMap(before, after));
     } else {
       // Fallback: match any listener containing the port
       const portRegex = new RegExp(`(listener\\s+[^{]+\\{[^}]*address\\s+[*0-9.:]*:${defaultPort}\\b[^}]*?)(\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*)?([^}]*\\})`, 's');
       if (portRegex.test(content)) {
-        content = content.replace(portRegex, (match, before, oldMap, after) => {
-          const cleanBefore = before.replace(new RegExp(`\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*`, 'g'), '');
-          const cleanAfter = after.replace(new RegExp(`\\n?\\s*map\\s+${domain.replace(/\./g, '\\.')}\\s+[^\\n]*`, 'g'), '');
-          return `${cleanBefore}\n${mapLine}${cleanAfter}`;
-        });
+        content = content.replace(portRegex, (match, before, oldMap, after) => insertMap(before, after));
       }
     }
   };
@@ -338,9 +339,22 @@ export function removeVirtualHostSSL(domain) {
  * Generate CyberPanel-compatible vhconf.conf for OpenLiteSpeed WebAdmin
  * with Multi-Tenant User Isolation (extUser, extGroup, and cgroups v2)
  */
+export function resolveLsphpBinary(phpVersion = '83') {
+  const preferred = `/usr/local/lsws/lsphp${phpVersion}/bin/lsphp`;
+  if (process.platform !== 'linux' || existsSync(preferred)) {
+    return preferred;
+  }
+  for (const ver of ['83', '82', '81', '80', '74']) {
+    const candidate = `/usr/local/lsws/lsphp${ver}/bin/lsphp`;
+    if (existsSync(candidate)) return candidate;
+  }
+  return preferred;
+}
+
 export function generateCyberpanelVhConf(domain, docRoot, logsDir, phpVersion = '83', enableWildcard = false, systemUser = null) {
   const phpSuffix = phpVersion || '83';
   const wildcardAliases = enableWildcard ? `, *.${domain}` : '';
+  const lsphpBinPath = resolveLsphpBinary(phpSuffix);
 
   return `# ─────────────────────────────────────────────────────────────
 # OpenLiteSpeed Virtual Host Configuration for ${domain}
@@ -387,7 +401,7 @@ extprocessor lsphp${phpSuffix} {
   pcKeepAliveTimeout      60
   respBuffer              0
   autoStart               2
-  path                    /usr/local/lsws/lsphp${phpSuffix}/bin/lsphp
+  path                    ${lsphpBinPath}
   backlog                 100
   instances               1
 ${systemUser ? `  extUser                 ${systemUser}\n  extGroup                www-data\n` : ''}  priority                0

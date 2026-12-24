@@ -998,6 +998,16 @@ async function fixPluginPermissions(domain) {
   }
 }
 
+async function repairSiteCore(domain) {
+  toast(`Repairing WordPress core files & OpenLiteSpeed vhost mapping for ${domain}...`, 'info', 6000);
+  const res = await api(`/sites/${encodeURIComponent(domain)}/repair-core`, { method: 'POST' });
+  if (res?.success) {
+    toast(res.message || 'WordPress core & OLS vhost repaired!', 'success', 6000);
+  } else {
+    toast(res?.error || res?.details || 'Failed to repair WordPress core & vhost', 'error', 6000);
+  }
+}
+
 async function deleteSite(domain) {
   if (!confirm(`Delete site ${domain}? This cannot be undone.`)) return;
   const result = await api(`/sites/${domain}?removeFiles=true&removeDatabase=true`, { method: 'DELETE' });
@@ -1192,6 +1202,9 @@ async function renderSiteManage(container, domain) {
             </button>
             <button class="btn btn-secondary btn-sm" onclick="fixPluginPermissions('${escapeHTML(domain)}')">
               🔌 Fix Plugin Install / Delete
+            </button>
+            <button class="btn btn-secondary btn-sm" onclick="repairSiteCore('${escapeHTML(domain)}')">
+              🩹 Repair WP Core & VHost
             </button>
             <button class="btn btn-secondary btn-sm" onclick="takeSiteBackupNow('${escapeHTML(domain)}')">
               📦 Take Backup Now

@@ -132,6 +132,7 @@ export default async function sitesRoutes(app) {
       );
 
       // 4. Ensure WP-CLI binary exists
+      // 4. Ensure WP-CLI & PHP CLI binaries exist
       let wpBin = config.bin.wp || '/usr/local/bin/wp';
       if (!existsSync(wpBin)) {
         if (existsSync('/usr/bin/wp')) wpBin = '/usr/bin/wp';
@@ -143,28 +144,57 @@ export default async function sitesRoutes(app) {
         }
       }
 
+      const resolvePhpCli = (ver = '83') => {
+        const candidates = [
+          `/usr/local/lsws/lsphp${ver}/bin/php`,
+          '/usr/bin/php',
+          '/usr/local/lsws/lsphp83/bin/php',
+          '/usr/local/lsws/lsphp82/bin/php',
+          '/usr/local/lsws/lsphp81/bin/php',
+        ];
+        return candidates.find((p) => existsSync(p)) || null;
+      };
+      const phpCliBin = resolvePhpCli(phpVersion);
+      const runWp = (args) => {
+        const wpEnv = {
+          ...process.env,
+          PATH: `/usr/local/lsws/lsphp${phpVersion}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+        };
+        return phpCliBin
+          ? run(phpCliBin, [wpBin, ...args], { cwd: docRoot, env: wpEnv })
+          : run(wpBin, args, { cwd: docRoot, env: wpEnv });
+      };
+
       // 5. Download and extract WordPress core files
       let downloaded = false;
       try {
-        const wpDl = await run(wpBin, [
+        const wpDl = await runWp([
           'core', 'download',
           '--path=' + docRoot,
           '--locale=en_US',
           '--allow-root',
-        ], { cwd: docRoot });
-        downloaded = wpDl.code === 0 && existsSync(join(docRoot, 'wp-load.php'));
+        ]);
+        downloaded = wpDl.code === 0 && existsSync(join(docRoot, 'wp-load.php')) && existsSync(join(docRoot, 'wp-admin', 'index.php'));
       } catch {}
 
-      if (!downloaded || !existsSync(join(docRoot, 'wp-load.php'))) {
+      if (!downloaded || !existsSync(join(docRoot, 'wp-load.php')) || !existsSync(join(docRoot, 'wp-admin', 'index.php'))) {
         try {
-          await shell(`curl -fsSL https://wordpress.org/latest.tar.gz | tar -xz --strip-components=1 -C "${docRoot}"`);
+          const tmpTar = `/tmp/wp_latest_${cleanDomain.replace(/[^a-z0-9]/g, '_')}.tar.gz`;
+          await shell(`curl -fsSL -L https://wordpress.org/latest.tar.gz -o "${tmpTar}" && tar -xzf "${tmpTar}" --strip-components=1 -C "${docRoot}" && rm -f "${tmpTar}"`);
         } catch {}
+      }
+
+      if (process.platform === 'linux' && (!existsSync(join(docRoot, 'wp-load.php')) || !existsSync(join(docRoot, 'wp-admin', 'index.php')))) {
+        return reply.code(500).send({
+          error: 'Failed to download/extract WordPress core files',
+          details: `wp-load.php or wp-admin/index.php missing in ${docRoot}. Check outbound internet access to wordpress.org or disk space.`,
+        });
       }
 
       // 6. Create wp-config.php
       let configCreated = false;
       try {
-        const wpCfg = await run(wpBin, [
+        const wpCfg = await runWp([
           'config', 'create',
           '--path=' + docRoot,
           `--dbname=${dbName}`,
@@ -174,7 +204,7 @@ export default async function sitesRoutes(app) {
           '--dbprefix=wp_',
           '--allow-root',
           '--force',
-        ], { cwd: docRoot });
+        ]);
         configCreated = wpCfg.code === 0 && existsSync(join(docRoot, 'wp-config.php'));
       } catch {}
 
@@ -201,7 +231,7 @@ export default async function sitesRoutes(app) {
       const siteTitleStr = siteTitle && siteTitle.trim() ? siteTitle.trim() : cleanDomain;
 
       try {
-        await run(wpBin, [
+        await runWp([
           'core', 'install',
           '--path=' + docRoot,
           `--url=http://${cleanDomain}`,
@@ -211,22 +241,22 @@ export default async function sitesRoutes(app) {
           `--admin_password=${siteAdminPass}`,
           '--skip-email',
           '--allow-root',
-        ], { cwd: docRoot });
+        ]);
       } catch {}
 
       // 8. Install LiteSpeed Cache plugin & optimize static cache
       if (enableLSCache) {
         try {
-          await run(wpBin, [
+          await runWp([
             'plugin', 'install', 'litespeed-cache',
             '--activate',
             '--path=' + docRoot,
             '--allow-root',
-          ], { cwd: docRoot });
+          ]);
 
           // Configure WP-CLI static optimization
-          await run(wpBin, ['lscache-param', 'set', 'optm_qs', 'true', '--path=' + docRoot, '--allow-root'], { cwd: docRoot });
-          await run(wpBin, ['lscache-param', 'set', 'cache-ttl_static', '2419200', '--path=' + docRoot, '--allow-root'], { cwd: docRoot });
+          await runWp(['lscache-param', 'set', 'optm_qs', 'true', '--path=' + docRoot, '--allow-root']);
+          await runWp(['lscache-param', 'set', 'cache-ttl_static', '2419200', '--path=' + docRoot, '--allow-root']);
         } catch {}
       }
 
@@ -247,7 +277,6 @@ export default async function sitesRoutes(app) {
       };
       await createOrUpdateSystemdSlice(systemUser, defaultLimits);
       await applyDiskQuota(systemUser, defaultLimits.diskMb);
-      await enforceDirectorySecurity(cleanDomain, systemUser);
 
       // 10. Ensure OLS dual listeners (Default :80 and DefaultHTTPS :443) exist
       ensureOlsListeners();
@@ -257,15 +286,16 @@ export default async function sitesRoutes(app) {
       mkdirSync(vhostConfDir, { recursive: true });
 
       const vhconfContent = generateCyberpanelVhConf(cleanDomain, docRoot, logsDir, phpVersion, enableWildcard, systemUser);
-      writeFileSync(join(vhostConfDir, 'vhconf.conf'), vhconfContent);
+      const vhconfFilePath = join(vhostConfDir, 'vhconf.conf');
+      writeFileSync(vhconfFilePath, vhconfContent);
+      if (process.platform === 'linux') {
+        await shell(`chmod 755 "${vhostConfDir}" && chmod 644 "${vhconfFilePath}" 2>/dev/null || true`);
+      }
 
       // 12. Add Virtual Host to OLS and map to both port 80 and port 443 listeners
       addVirtualHostToOls(cleanDomain, enableWildcard);
 
-      // 13. Graceful restart OLS
-      await run(config.bin.lswsctrl, ['restart']);
-
-      // 14. Save site record
+      // 13. Save site record first so isolation/security sees it
       const site = {
         id: crypto.randomUUID(),
         domain: cleanDomain,
@@ -287,6 +317,12 @@ export default async function sitesRoutes(app) {
 
       sites.push(site);
       saveSites(sites);
+
+      // 14. Enforce directory security (755/644, wp-content 2775/664, wp-config 600) & restart OpenLiteSpeed
+      await enforceDirectorySecurity(cleanDomain, systemUser);
+      if (process.platform === 'linux') {
+        await shell('systemctl restart lsws 2>/dev/null || systemctl restart openlitespeed 2>/dev/null || /usr/local/lsws/bin/lswsctrl restart 2>/dev/null || true');
+      }
 
       return {
         success: true,
@@ -591,6 +627,67 @@ export default async function sitesRoutes(app) {
         error: 'Failed to fix plugin permissions',
         details: err.message,
       });
+    }
+  });
+
+  // ─── Repair WordPress Core Files & OLS VHost Mapping ───
+  app.post('/:domain/repair-core', async (request, reply) => {
+    try {
+      const sites = loadSites();
+      const domain = request.params.domain;
+      const site = sites.find((s) => s.domain.toLowerCase() === domain.toLowerCase());
+      if (!site) return reply.code(404).send({ error: 'Site not found' });
+
+      const cleanDomain = site.domain;
+      const siteRoot = site.docRoot ? dirname(site.docRoot) : join(config.webRoot, cleanDomain);
+      const docRoot = site.docRoot || join(siteRoot, 'public_html');
+      const logsDir = join(siteRoot, 'logs');
+      mkdirSync(docRoot, { recursive: true });
+      mkdirSync(logsDir, { recursive: true });
+
+      // 1. Download/restore missing WordPress core files without overwriting wp-content or wp-config.php
+      if (process.platform === 'linux' && (!existsSync(join(docRoot, 'wp-admin', 'index.php')) || !existsSync(join(docRoot, 'wp-load.php')))) {
+        const tmpTar = `/tmp/wp_repair_${cleanDomain.replace(/[^a-z0-9]/g, '_')}.tar.gz`;
+        const tmpDir = `/tmp/wp_repair_${cleanDomain.replace(/[^a-z0-9]/g, '_')}`;
+        await shell(
+          `curl -fsSL -L https://wordpress.org/latest.tar.gz -o "${tmpTar}" && ` +
+          `mkdir -p "${tmpDir}" && tar -xzf "${tmpTar}" --strip-components=1 -C "${tmpDir}" && ` +
+          `cp -rn "${tmpDir}/." "${docRoot}/" && ` +
+          `rm -rf "${tmpTar}" "${tmpDir}"`
+        );
+      }
+
+      // 2. Ensure wp-config.php is complete
+      ensureFullWpConfigFile(docRoot, site);
+      ensureDirectFsMethod(docRoot);
+
+      // 3. Ensure OLS listeners, vhconf.conf, and httpd_config.conf mapping exist
+      const correctUser = await detectSystemUser(cleanDomain, site);
+      ensureOlsListeners();
+      const vhostConfDir = join(config.vhostsDir, cleanDomain);
+      mkdirSync(vhostConfDir, { recursive: true });
+      const vhconfPath = join(vhostConfDir, 'vhconf.conf');
+      if (!existsSync(vhconfPath)) {
+        const vhconfContent = generateCyberpanelVhConf(cleanDomain, docRoot, logsDir, site.phpVersion || '83', site.wildcard, correctUser);
+        writeFileSync(vhconfPath, vhconfContent);
+      }
+      if (process.platform === 'linux') {
+        await shell(`chmod 755 "${vhostConfDir}" && chmod 644 "${vhconfPath}" 2>/dev/null || true`);
+      }
+      addVirtualHostToOls(cleanDomain, Boolean(site.wildcard));
+      if (site.ssl) {
+        updateVirtualHostSSL(cleanDomain, Boolean(site.wildcard));
+      }
+
+      // 4. Enforce permissions & restart OLS
+      await enforceDirectorySecurity(cleanDomain, correctUser);
+
+      return {
+        success: true,
+        message: `WordPress core files, OLS vhost mapping, and permissions repaired for '${cleanDomain}'.`,
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: 'Failed to repair WordPress core & vhost', details: err.message });
     }
   });
 
