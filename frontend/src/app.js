@@ -1021,12 +1021,63 @@ async function fixSiteRedis(domain, mode = 'disable') {
   }
 }
 
-async function resetWordPressSite(domain) {
-  if (!confirm(`⚠️ RESET WORDPRESS SITE: ${domain}?\n\nThis will delete ALL existing posts, pages, plugins, themes, and uploads and reinstall a fresh default WordPress.\n\nYour Admin login credentials, domain, SSL, and vhost will be KEPT.\n\nThis cannot be undone!`)) {
+function resetWordPressSite(domain) {
+  showModal(`⚠️ Reset WordPress Site — ${domain}`, `
+    <div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);border-radius:8px;padding:12px;margin-bottom:16px;font-size:0.88rem;line-height:1.5;">
+      <strong style="color:#f87171;">Warning — Destructive Action!</strong><br>
+      This will permanently delete <strong>ALL posts, pages, images, uploads, plugins, themes, and database content</strong> on <strong>${escapeHTML(domain)}</strong> and reinstall a fresh default WordPress.<br>
+      <span style="color:#34d399;">✓ Your Admin login credentials, domain, SSL certificate, and vhost will be KEPT.</span>
+    </div>
+    <div class="form-group mb-3">
+      <label class="form-label" style="font-weight:600;font-size:0.85rem;margin-bottom:6px;display:block;">
+        1. Type <code style="color:#f87171;">delete</code> to confirm:
+      </label>
+      <input type="text" id="reset-wp-confirm-text" class="input" placeholder="delete" autocomplete="off" style="width:100%;" oninput="validateResetWpModal('${escapeHTML(domain)}')">
+    </div>
+    <div class="form-group">
+      <label class="form-label" style="font-weight:600;font-size:0.85rem;margin-bottom:6px;display:block;">
+        2. Type the site name <code style="color:#f87171;">${escapeHTML(domain)}</code> to confirm:
+      </label>
+      <input type="text" id="reset-wp-confirm-domain" class="input" placeholder="${escapeHTML(domain)}" autocomplete="off" style="width:100%;" oninput="validateResetWpModal('${escapeHTML(domain)}')">
+    </div>
+  `, `
+    <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+    <button class="btn btn-danger" id="btn-confirm-reset-wp" disabled onclick="executeResetWordPressSite('${escapeHTML(domain)}')">
+      🔄 Confirm & Reset WordPress
+    </button>
+  `);
+}
+
+function validateResetWpModal(domain) {
+  const txt = document.getElementById('reset-wp-confirm-text')?.value?.trim().toLowerCase();
+  const dom = document.getElementById('reset-wp-confirm-domain')?.value?.trim().toLowerCase();
+  const btn = document.getElementById('btn-confirm-reset-wp');
+  if (btn) {
+    btn.disabled = !(txt === 'delete' && dom === domain.toLowerCase());
+  }
+}
+
+async function executeResetWordPressSite(domain) {
+  const confirmText = document.getElementById('reset-wp-confirm-text')?.value?.trim();
+  const confirmDomain = document.getElementById('reset-wp-confirm-domain')?.value?.trim();
+
+  if (confirmText?.toLowerCase() !== 'delete' || confirmDomain?.toLowerCase() !== domain.toLowerCase()) {
+    toast(`Please type 'delete' and '${domain}' to confirm.`, 'error');
     return;
   }
+
+  const btn = document.getElementById('btn-confirm-reset-wp');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Resetting WordPress…';
+  }
+
   toast(`Resetting ${domain} to fresh default WordPress (keeping admin login)…`, 'info', 10000);
-  const res = await api(`/sites/${encodeURIComponent(domain)}/reset-wp`, { method: 'POST' });
+  const res = await api(`/sites/${encodeURIComponent(domain)}/reset-wp`, {
+    method: 'POST',
+    body: { confirmText, confirmDomain },
+  });
+
   if (res?.success) {
     toast(res.message || 'WordPress site reset to default!', 'success', 6000);
     if (res.credentials) {
@@ -1042,8 +1093,14 @@ async function resetWordPressSite(domain) {
           </table>
         </div>
       `, `<button class="btn btn-primary" onclick="closeModal()">Done</button>`);
+    } else {
+      closeModal();
     }
   } else {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '🔄 Confirm & Reset WordPress';
+    }
     toast(res?.error || res?.details || 'Failed to reset WordPress site', 'error', 7000);
   }
 }

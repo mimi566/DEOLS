@@ -800,6 +800,17 @@ define( 'WP_REDIS_PORT', 6379 );
 
       const site = sites[idx];
       const cleanDomain = site.domain;
+      const { confirmText, confirmDomain } = request.body || {};
+
+      if (
+        String(confirmText || '').trim().toLowerCase() !== 'delete' ||
+        String(confirmDomain || '').trim().toLowerCase() !== cleanDomain.toLowerCase()
+      ) {
+        return reply.code(400).send({
+          error: `Confirmation failed: please type 'delete' and the exact domain '${cleanDomain}' to reset WordPress.`,
+        });
+      }
+
       const docRoot = site.docRoot || join(config.webRoot, cleanDomain, 'public_html');
       const wpConfigPath = join(docRoot, 'wp-config.php');
 
